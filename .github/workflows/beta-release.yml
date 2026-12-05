@@ -82,7 +82,7 @@ jobs:
       # Create the pre-release shell first so parallel mac/win jobs only attach files
       # (avoids two softprops calls racing to create the same release).
       - name: Create GitHub pre-release shell
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -208,7 +208,7 @@ jobs:
           cat dist/SHA256SUMS-mac.txt
 
       - name: Upload mac beta assets
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -321,7 +321,7 @@ jobs:
           cat dist/SHA256SUMS-win.txt
 
       - name: Upload Windows beta assets
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
