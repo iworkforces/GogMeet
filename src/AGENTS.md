@@ -36,11 +36,11 @@ Process and layer split. `main/` owns Node and Electron. `preload/` is the only 
 |------|-------|
 | Add an IPC channel | `shared/ipc-channels.ts` → `main/ipc-handlers/*` → `preload/index.ts` → renderer |
 | Calendar result / UI phase | `domain/entities/calendar-result.ts`, `calendar-ui-state.ts` |
-| Google sync | `main/calendar/auth/google-sync-tokens.ts`, `providers/google-calendar.ts` (ADR 0002) |
+| Google sync | `main/calendar/auth/google-sync-tokens.ts`, `providers/google-calendar.ts` (ADR 0002, ADR 0003) |
 | Single-flight refresh | `main/calendar/refresh-coordinator.ts` via `refreshCalendarPublication` |
 | Join / open | `shell-meeting-opener.ts`, `join-meeting.ts`, `graph.join.byId` |
 | Settings schema | `domain/entities/settings.ts` (v3), `services/settings-parse.ts` |
-| New meeting host | Swift `findMeetUrl`, `domain/services/url-extract.ts`, `policies/meet-url-allowlist.ts`, domain tests |
+| New meeting host | Swift `MeetingLinkFinder`, `domain/services/url-extract.ts`, `policies/meet-url-allowlist.ts`, domain tests |
 | Packaged probes | `main/app/performance-probe.ts`, `main/app/performance-probes/` — lab/CI only |
 | Window chrome | `main/utils/window-chrome.ts` (`#0d1117` for settings, about, update) |
 
