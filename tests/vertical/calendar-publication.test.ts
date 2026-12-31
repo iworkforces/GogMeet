@@ -2,11 +2,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { CalendarPublication } from "../../src/domain/entities/calendar-publication.js";
 import { calendarLiveOk, calendarOfflineOk } from "../../src/domain/entities/calendar-result.js";
+import type { CalendarResult } from "../../src/domain/entities/calendar-result.js";
 import { DEFAULT_SETTINGS } from "../../src/domain/entities/settings.js";
+import type { AppSettings } from "../../src/domain/entities/settings.js";
 import type { Api } from "../../src/preload/index.js";
 import { IPC_CHANNELS } from "../../src/shared/ipc-channels.js";
-import type { IpcRendererEvent, WebContents } from "electron";
-import { asTestIsoUtc, createMockEvent, okCalendarResult } from "../helpers/test-utils.js";
+import type { BrowserWindow, IpcRendererEvent, WebContents } from "electron";
+import {
+  asTestEventId,
+  asTestIsoUtc,
+  createMockEvent,
+  okCalendarResult,
+} from "../helpers/test-utils.js";
 
 const loopback = await vi.hoisted(async () => {
   const { runInNewContext } = await import("node:vm");
@@ -19,6 +26,7 @@ const loopback = await vi.hoisted(async () => {
   const sender = { isDestroyed: vi.fn(() => false) };
   const senderWindow = { webContents: sender, isDestroyed: vi.fn(() => false) };
   const settings = { current: null as object | null };
+  const provider = { getEvents: vi.fn(), getPermissionStatus: async () => "granted" };
 
   const removeListener = vi.fn((channel: string, listener: RendererListener) => {
     listeners.get(channel)?.delete(listener);
@@ -48,6 +56,7 @@ const loopback = await vi.hoisted(async () => {
     listeners,
     senderFrame,
     settings,
+    provider,
     removeListener,
     electron: {
       BrowserWindow: {
@@ -56,6 +65,8 @@ const loopback = await vi.hoisted(async () => {
       app: {
         getAppPath: vi.fn(() => "/app"),
         getPath: vi.fn(() => "/tmp/gogmeet-vertical"),
+        getLoginItemSettings: vi.fn(() => ({ openAtLogin: false })),
+        setLoginItemSettings: vi.fn(),
         isPackaged: false,
       },
       contextBridge: {
@@ -82,9 +93,9 @@ const loopback = await vi.hoisted(async () => {
       ipcRenderer,
       Notification: vi.fn(),
       safeStorage: {
-        isEncryptionAvailable: vi.fn(() => false),
-        encryptString: vi.fn(),
-        decryptString: vi.fn(),
+        isAsyncEncryptionAvailable: vi.fn(async () => false),
+        encryptStringAsync: vi.fn(),
+        decryptStringAsync: vi.fn(),
       },
       shell: { openExternal: vi.fn(async (_url: string) => undefined) },
     },
@@ -92,6 +103,11 @@ const loopback = await vi.hoisted(async () => {
 });
 
 vi.mock("electron", () => loopback.electron);
+// Only graphs that keep the real calendar facade reach the provider.
+vi.mock("../../src/main/calendar/factory.js", () => ({
+  getActiveCalendarProvider: async () => loopback.provider,
+  resetCalendarProvider: vi.fn(),
+}));
 
 type TrackedDocumentListener = {
   readonly type: string;
@@ -119,6 +135,7 @@ function safetyCleanup(): void {
   loopback.handlers.clear();
   loopback.listeners.clear();
   loopback.settings.current = null;
+  loopback.provider.getEvents.mockReset();
   loopback.senderFrame.url = "https://invalid.example/";
   loopback.electron.shell.openExternal.mockClear();
   document.body.replaceChildren();
@@ -164,7 +181,6 @@ describe("calendar publication vertical path", () => {
         }
         trackedDocumentListeners.length = 0;
       };
-      vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
       const generationOneEvent = createMockEvent({
         title: "Deferred generation one",
@@ -365,4 +381,155 @@ describe("calendar publication vertical path", () => {
       }
     },
   );
+});
+
+describe("settings change vertical path", () => {
+  const NOW = new Date(2026, 8, 21, 12);
+
+  /** The real graph, scheduler and popover around a provider that only counts its calls. */
+  async function openPopover() {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    vi.resetModules();
+    originalApiDescriptor = Object.getOwnPropertyDescriptor(window, "api");
+    loopback.settings.current = DEFAULT_SETTINGS;
+    loopback.senderFrame.url = "http://localhost:5173/";
+    document.body.innerHTML = '<div id="app"></div>';
+    const nativeAddEventListener = document.addEventListener.bind(document);
+    const nativeRemoveEventListener = document.removeEventListener.bind(document);
+    vi.spyOn(document, "addEventListener").mockImplementation(
+      (
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | AddEventListenerOptions,
+      ) => {
+        trackedDocumentListeners.push({ type, listener, options });
+        nativeAddEventListener(type, listener, options);
+      },
+    );
+    removeTrackedDocumentListeners = () => {
+      for (const { type, listener, options } of trackedDocumentListeners) {
+        nativeRemoveEventListener(type, listener, options);
+      }
+    };
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    vi.spyOn(console, "debug").mockImplementation(() => undefined);
+
+    const today = createMockEvent({
+      id: asTestEventId("today"),
+      title: "Today",
+      startDate: asTestIsoUtc(new Date(2026, 8, 21, 15).toISOString()),
+      endDate: asTestIsoUtc(new Date(2026, 8, 21, 16).toISOString()),
+    });
+    const tomorrow = createMockEvent({
+      id: asTestEventId("tomorrow"),
+      title: "Next-day sync",
+      startDate: asTestIsoUtc(new Date(2026, 8, 22, 9).toISOString()),
+      endDate: asTestIsoUtc(new Date(2026, 8, 22, 10).toISOString()),
+    });
+    loopback.provider.getEvents.mockImplementation(async () =>
+      calendarLiveOk([today, tomorrow], "complete", Date.now()),
+    );
+
+    const [{ registerCalendarHandlers }, { registerSettingsHandlers }, { testAppGraph }] =
+      await Promise.all([
+        import("../../src/main/ipc-handlers/calendar.js"),
+        import("../../src/main/ipc-handlers/settings.js"),
+        import("../helpers/app-graph.js"),
+      ]);
+    let settings: AppSettings = DEFAULT_SETTINGS;
+    const graph = testAppGraph({
+      settings: {
+        get: () => settings,
+        update: async (partial) => (settings = { ...settings, ...partial }),
+      },
+    });
+    const popover = {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        send: (channel: string, payload: unknown) => {
+          for (const listener of loopback.listeners.get(channel) ?? []) listener({}, payload);
+        },
+      },
+    }.As<BrowserWindow>();
+    registerCalendarHandlers(graph);
+    registerSettingsHandlers(popover, graph);
+    await import("../../src/preload/index.js");
+    await import("../../src/renderer/index.js");
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    graph.scheduler.setWindow(popover);
+    graph.scheduler.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shownTitles()).toEqual(["Today", "Next-day sync"]);
+    loopback.provider.getEvents.mockClear();
+    return { api: window.As<Window & { readonly api: Api }>().api, graph };
+  }
+
+  function shownTitles(): (string | null)[] {
+    return [...document.querySelectorAll(".meeting-title")].map((title) => title.textContent);
+  }
+
+  it.each([
+    ["a timing key that restarts the scheduler", { quietHoursStart: "21:00" }, 1],
+    ["the tomorrow toggle that forces a poll", { showTomorrowMeetings: false }, 1],
+    ["launch at login", { launchAtLogin: true }, 0],
+  ])("costs %s exactly the provider calls main asks for", async (_label, change, calls) => {
+    // Given the running app with a loaded list.
+    const { api, graph } = await openPopover();
+    try {
+      // When one setting is stored and everything it starts has finished.
+      await api.settings.set(change);
+      await vi.advanceTimersByTimeAsync(0);
+      // Then the popover added no fetch of its own.
+      expect(loopback.provider.getEvents).toHaveBeenCalledTimes(calls);
+      expect(shownTitles()).toContain("Today");
+    } finally {
+      graph.scheduler.stop();
+    }
+  });
+
+  it("hides tomorrow before main's poll returns and then shows that poll", async () => {
+    // Given a provider that is slow to answer.
+    const { api, graph } = await openPopover();
+    try {
+      const slow = Promise.withResolvers<CalendarResult>();
+      loopback.provider.getEvents.mockReturnValueOnce(slow.promise);
+      // When the toggle is stored, the cached list is filtered without waiting.
+      await api.settings.set({ showTomorrowMeetings: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(loopback.provider.getEvents).toHaveBeenCalledOnce();
+      expect(shownTitles()).toEqual(["Today"]);
+      // Then main's own poll replaces the list when it arrives.
+      const added = createMockEvent({
+        title: "Added",
+        startDate: asTestIsoUtc(new Date(2026, 8, 21, 17).toISOString()),
+        endDate: asTestIsoUtc(new Date(2026, 8, 21, 18).toISOString()),
+      });
+      slow.resolve(calendarLiveOk([added], "complete", Date.now()));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(shownTitles()).toEqual(["Added"]);
+    } finally {
+      graph.scheduler.stop();
+    }
+  });
+
+  it("carries the refresh button's reason to the provider and nothing else's", async () => {
+    // Given the running app.
+    const { graph } = await openPopover();
+    const reasons = () => loopback.provider.getEvents.mock.calls.map(([, reason]) => reason);
+    try {
+      // When the user presses refresh and later shows the popover again.
+      document.querySelector<HTMLButtonElement>("[data-action='refresh']")?.click();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.setSystemTime(NOW.getTime() + 60_000);
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+      // Then only the button counts as a user refresh.
+      expect(reasons()).toEqual(["user", "background"]);
+    } finally {
+      graph.scheduler.stop();
+    }
+  });
 });
