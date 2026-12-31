@@ -4,6 +4,7 @@ import { type PollState, createPollState } from "./state-poll.js";
 import { type RuntimeState, createRuntimeState } from "./state-runtime.js";
 
 export type { ScheduledEventSnapshot } from "./state-timers.js";
+export { isInMeetingTitleActive } from "./state-display.js";
 export type { PowerCallbacks } from "./state-runtime.js";
 export {
   clearInMeetingState,

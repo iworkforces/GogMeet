@@ -1,4 +1,5 @@
 import type { EventId } from "../../../domain/entities/brand.js";
+import type { TimersState } from "./state-timers.js";
 
 export interface DisplayState {
   activeTitleEventId: EventId | null;
@@ -14,4 +15,11 @@ export function createDisplayState(): DisplayState {
     titleDirty: false,
     inMeetingDirty: false,
   };
+}
+
+/** A running meeting owns the tray title; upcoming countdowns must not write over it. */
+export function isInMeetingTitleActive(
+  s: DisplayState & Pick<TimersState, "inMeetingIntervals">,
+): boolean {
+  return s.activeInMeetingEventId !== null && s.inMeetingIntervals.has(s.activeInMeetingEventId);
 }
