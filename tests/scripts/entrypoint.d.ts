@@ -1,0 +1,1 @@
+export function isMainScript(moduleUrl: string, scriptPath?: string): boolean;
