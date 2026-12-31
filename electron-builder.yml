@@ -53,7 +53,8 @@ mac:
   extendInfo:
     LSUIElement: true
     NSCalendarsFullAccessUsageDescription: GogMeet needs calendar access to find your Google Meet events.
-    NSAppleEventsUsageDescription: GogMeet uses AppleScript to check calendar permission status.
+    # macOS 13 reads this older key.
+    NSCalendarsUsageDescription: GogMeet needs calendar access to find your Google Meet events.
   # Custom afterSign (build/notarize.cjs) owns notarize + staple — do not enable dual path
   notarize: false
 
