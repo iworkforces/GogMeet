@@ -40,9 +40,12 @@ vi.mock("electron", () => ({
   session: { defaultSession: { webRequest: { onHeadersReceived: vi.fn() } } },
   BrowserWindow: vi.fn(),
   safeStorage: {
-    isEncryptionAvailable: () => true,
-    encryptString: (s: string) => Buffer.from(s),
-    decryptString: (b: Buffer) => b.toString("utf-8"),
+    isAsyncEncryptionAvailable: async () => true,
+    encryptStringAsync: async (s: string) => Buffer.from(s),
+    decryptStringAsync: async (b: Buffer) => ({
+      shouldReEncrypt: false,
+      result: b.toString("utf-8"),
+    }),
   },
 }));
 
