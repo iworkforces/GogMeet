@@ -1,6 +1,7 @@
 import type { CalendarPublication } from "../../domain/entities/calendar-publication.js";
 import type { CalendarPort } from "../application/ports/calendar-port.js";
 import type { ForcePollOptions } from "../scheduler/facade.js";
+import { calendarLog } from "../utils/log.js";
 
 export interface CalendarWatcherDependencies {
   readonly getCalendarPort: () => Promise<CalendarPort>;
@@ -37,7 +38,7 @@ export function createCalendarWatcher(dependencies: CalendarWatcherDependencies)
           port.startWatch(() => {
             if (started && lifecycleGeneration === generation) {
               void dependencies.forcePoll({ reason: "watch" }).catch((err: unknown) => {
-                console.warn("[calendar-watcher] watch poll failed:", err);
+                calendarLog.warn("watch-poll-failed", { error: err });
               });
             }
           });
@@ -49,7 +50,7 @@ export function createCalendarWatcher(dependencies: CalendarWatcherDependencies)
       .catch((err: unknown) => {
         if (started && lifecycleGeneration === generation) {
           pendingPort = null;
-          console.warn("[calendar-watcher] Failed to start watch:", err);
+          calendarLog.warn("watch-start-failed", { error: err });
         }
       });
   };
@@ -63,7 +64,7 @@ export function createCalendarWatcher(dependencies: CalendarWatcherDependencies)
     try {
       watchPort?.stopWatch?.();
     } catch (err) {
-      console.warn("[calendar-watcher] stopWatch failed:", err);
+      calendarLog.warn("watch-stop-failed", { error: err });
     }
     watchPort = null;
     console.log("[calendar-watcher] Stopped");
@@ -76,7 +77,7 @@ export function createCalendarWatcher(dependencies: CalendarWatcherDependencies)
       try {
         watchPort.reviveWatch();
       } catch (err) {
-        console.warn("[calendar-watcher] revive failed:", err);
+        calendarLog.warn("watch-revive-failed", { error: err });
       }
       return;
     }
@@ -93,7 +94,7 @@ export function createCalendarWatcher(dependencies: CalendarWatcherDependencies)
       })
       .catch((err: unknown) => {
         if (started && lifecycleGeneration === generation) {
-          console.warn("[calendar-watcher] revive failed:", err);
+          calendarLog.warn("watch-revive-failed", { error: err });
         }
       });
   };

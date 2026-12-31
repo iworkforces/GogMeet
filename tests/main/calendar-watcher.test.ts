@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createCalendarWatcher } from "../../src/main/facades/calendar-watcher.js";
 import type { CalendarWatcherDependencies } from "../../src/main/facades/calendar-watcher.js";
 import type { CalendarPort } from "../../src/main/application/ports/calendar-port.js";
+import { captureLog } from "../helpers/main-log.js";
 
 function createDependencies(getCalendarPort: CalendarWatcherDependencies["getCalendarPort"]): {
   readonly dependencies: CalendarWatcherDependencies;
@@ -74,19 +75,17 @@ describe("createCalendarWatcher", () => {
 
   it("warns when port resolution fails", async () => {
     const { dependencies } = createDependencies(() => Promise.reject(new Error("no provider")));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const watcher = createCalendarWatcher(dependencies);
 
     watcher.start();
 
     await vi.waitFor(() =>
-      expect(warn).toHaveBeenCalledWith(
-        "[calendar-watcher] Failed to start watch:",
-        expect.any(Error),
-      ),
+      expect(lines).toEqual([
+        "[warn] (calendar) watch-start-failed error=Error message=[redacted]",
+      ]),
     );
     watcher.stop();
-    warn.mockRestore();
   });
 
   it("warns and clears lifecycle state when stopWatch fails", async () => {
@@ -97,7 +96,7 @@ describe("createCalendarWatcher", () => {
     const { dependencies } = createDependencies(() =>
       Promise.resolve({ startWatch, stopWatch }.As<CalendarPort>()),
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const watcher = createCalendarWatcher(dependencies);
 
     watcher.start();
@@ -106,8 +105,7 @@ describe("createCalendarWatcher", () => {
     watcher.stop();
 
     expect(stopWatch).toHaveBeenCalledOnce();
-    expect(warn).toHaveBeenCalledWith("[calendar-watcher] stopWatch failed:", expect.any(Error));
-    warn.mockRestore();
+    expect(lines).toEqual(["[warn] (calendar) watch-stop-failed error=Error message=[redacted]"]);
   });
 
   it("does not start a port that resolves after stop", async () => {
@@ -172,15 +170,14 @@ describe("createCalendarWatcher", () => {
     const { dependencies } = createDependencies(() =>
       Promise.resolve({ startWatch, reviveWatch }.As<CalendarPort>()),
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const watcher = createCalendarWatcher(dependencies);
 
     watcher.start();
     await vi.waitFor(() => expect(startWatch).toHaveBeenCalledOnce());
 
     expect(() => watcher.revive()).not.toThrow();
-    expect(warn).toHaveBeenCalledWith("[calendar-watcher] revive failed:", expect.any(Error));
-    warn.mockRestore();
+    expect(lines).toEqual(["[warn] (calendar) watch-revive-failed error=Error message=[redacted]"]);
   });
 
   it("warns without an unhandled rejection when watch polling fails", async () => {
@@ -192,7 +189,7 @@ describe("createCalendarWatcher", () => {
       Promise.resolve({ startWatch }.As<CalendarPort>()),
     );
     forcePoll.mockRejectedValueOnce(new Error("poll failed"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const unhandledRejection = vi.fn();
     process.on("unhandledRejection", unhandledRejection);
     const watcher = createCalendarWatcher(dependencies);
@@ -204,11 +201,10 @@ describe("createCalendarWatcher", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
 
       expect(forcePoll).toHaveBeenCalledWith({ reason: "watch" });
-      expect(warn).toHaveBeenCalledWith("[calendar-watcher] watch poll failed:", expect.any(Error));
+      expect(lines).toEqual(["[warn] (calendar) watch-poll-failed error=Error message=[redacted]"]);
       expect(unhandledRejection).not.toHaveBeenCalled();
     } finally {
       process.off("unhandledRejection", unhandledRejection);
-      warn.mockRestore();
     }
   });
 
