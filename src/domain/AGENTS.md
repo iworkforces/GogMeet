@@ -1,6 +1,6 @@
 # domain/ (pure)
 
-Pure layer. No Electron, `node:*`, filesystem, or Swift. `eslint-plugin-boundaries` blocks every other layer. Vitest project `domain` floors are 90/90/90/80.
+Pure layer. No Electron, `node:*`, filesystem, or Swift. `eslint-plugin-boundaries` blocks every other layer. The coverage floors for this folder are in `tests/AGENTS.md`.
 
 ## STRUCTURE
 
