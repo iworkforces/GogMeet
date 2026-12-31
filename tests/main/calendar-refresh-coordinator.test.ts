@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import type { CalendarResult } from "../../src/domain/entities/calendar-result.js";
+import { calendarErr, type CalendarResult } from "../../src/domain/entities/calendar-result.js";
 import {
   CalendarRefreshCancelledError,
   createCalendarRefreshCoordinator,
@@ -52,6 +52,26 @@ describe("calendar refresh coordinator", () => {
     expect(coordinator.getLastPublication()).toEqual(publication);
   });
 
+  it("passes the refresh reason to the fetcher and keeps a queued user request", async () => {
+    const first = createDeferred<CalendarResult>();
+    const fetch = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(okResult("next"));
+    const coordinator = createCalendarRefreshCoordinator(fetch);
+
+    const waiters = [
+      coordinator.requestRefresh(),
+      coordinator.requestRefresh("user"),
+      coordinator.requestRefresh("background"),
+    ];
+    first.resolve(okResult("first"));
+    await Promise.all(waiters);
+    await coordinator.requestRefresh();
+
+    expect(fetch.mock.calls.map(([, reason]) => reason)).toEqual([
+      "background",
+      "user",
+      "background",
+    ]);
+  });
   it("ten concurrent requests produce at most current plus one follow-up", async () => {
     const first = createDeferred<CalendarResult>();
     const second = createDeferred<CalendarResult>();
@@ -114,9 +134,7 @@ describe("calendar refresh coordinator", () => {
   });
 
   it("manual refresh cannot resolve without a publication", async () => {
-    const coordinator = createCalendarRefreshCoordinator(async () =>
-      okResult("must-publish"),
-    );
+    const coordinator = createCalendarRefreshCoordinator(async () => okResult("must-publish"));
     const publication = await coordinator.requestRefresh();
     expect(publication).toMatchObject({
       publicationGeneration: expect.any(Number),
@@ -131,9 +149,7 @@ describe("calendar refresh coordinator", () => {
     const coordinator = createCalendarRefreshCoordinator((signal) => {
       calls += 1;
       seenSignal.current = signal;
-      return calls === 1
-        ? deferred.promise
-        : Promise.resolve(okResult("after-cancel"));
+      return calls === 1 ? deferred.promise : Promise.resolve(okResult("after-cancel"));
     });
 
     const pending = coordinator.requestRefresh();
@@ -159,9 +175,7 @@ describe("calendar refresh coordinator", () => {
     const coordinatorA = createCalendarRefreshCoordinator((signal) => {
       callsA += 1;
       signalA.current = signal;
-      return callsA === 1
-        ? firstA.promise
-        : Promise.resolve(okResult("a-after-cancel"));
+      return callsA === 1 ? firstA.promise : Promise.resolve(okResult("a-after-cancel"));
     });
     let callsB = 0;
     const coordinatorB = createCalendarRefreshCoordinator(async () => {
@@ -232,11 +246,9 @@ describe("calendar refresh coordinator", () => {
           reject(new DOMException("Aborted", "AbortError"));
           return;
         }
-        signal.addEventListener(
-          "abort",
-          () => reject(new DOMException("Aborted", "AbortError")),
-          { once: true },
-        );
+        signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+          once: true,
+        });
       });
       return okResult("never");
     });
@@ -252,5 +264,23 @@ describe("calendar refresh coordinator", () => {
       throw new Error("hard-failure");
     });
     await expect(coordinator.requestRefresh()).rejects.toThrow(/hard-failure/);
+  });
+
+  it("replaces the last publication only when it is reset", async () => {
+    const coordinator = createCalendarRefreshCoordinator(async () => okResult("old account"));
+    const publication = await coordinator.requestRefresh();
+
+    coordinator.cancel();
+    expect(coordinator.getLastPublication()).toBe(publication);
+
+    const pending = coordinator.requestRefresh();
+    const signedOut = calendarErr("Calendar disconnected", "permission-denied");
+    coordinator.reset(signedOut);
+    await expect(pending).rejects.toBeInstanceOf(CalendarRefreshCancelledError);
+    expect(coordinator.getLastPublication()).toEqual({
+      publicationGeneration: 3,
+      result: signedOut,
+    });
+    expect((await coordinator.requestRefresh()).publicationGeneration).toBe(4);
   });
 });
