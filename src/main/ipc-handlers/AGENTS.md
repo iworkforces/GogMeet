@@ -17,7 +17,7 @@ Type-safe IPC handler registry. Invoke handlers use `typedHandle()`; fire-and-fo
 | `window.ts`   | `registerWindowHandlers(win)`                                                                                                   | `WINDOW_SET_HEIGHT` fire-and-forget                                                                                                   |
 | `alert.ts`    | `registerAlertHandlers(graph)`                                                                                                  | `ALERT_DISMISSED` re-brands `id` then `graph.scheduler.cancelPendingBrowserOpen`                                                      |
 
-Calendar refresh is coordinated via `CALENDAR_GET_EVENTS` → `graph.calendar.getEvents` / `refreshCalendarPublication` (no separate force-poll IPC channel). Push channel is `CALENDAR_RESULT_UPDATED` with `CalendarPublication`.
+Calendar refresh is coordinated via `CALENDAR_GET_EVENTS` → `graph.calendar.getEvents(reason)` / `refreshCalendarPublication` (no separate force-poll IPC channel). Only a payload of exactly `{ reason: "user" }` counts as a user refresh, which may pass provider back-off; anything else is `background`. Push channel is `CALENDAR_RESULT_UPDATED` with `CalendarPublication`.
 
 Existing `CalendarPublication` and `CalendarUiState` channels carry the optional safe Darwin aggregate when a live partial result has one. It is numeric-only: `total`, `malformedRecord`, `malformedFieldCount`, `invalidIso`, `invalidId`, and `duplicateUid`. No new channel, handler, or renderer display is needed. Other results clear the UI-state aggregate, and Google partials carry no Darwin aggregate.
 
@@ -46,7 +46,7 @@ Existing `CalendarPublication` and `CalendarUiState` channels carry the optional
 | `APP_OPEN_EXTERNAL`           | app.ts       | invoke → `Result` via `graph.opener`             |
 | `APP_JOIN_MEETING`            | app.ts       | invoke `{ id }` → `Result` via `graph.join.byId` |
 | `APP_GET_VERSION`             | app.ts       | invoke                                           |
-| `CALENDAR_GET_EVENTS`         | calendar.ts  | invoke → `CalendarPublication`                   |
+| `CALENDAR_GET_EVENTS`         | calendar.ts  | invoke `{ reason }` → `CalendarPublication`      |
 | `CALENDAR_REQUEST_PERMISSION` | calendar.ts  | invoke (+ main `forcePoll` when granted)         |
 | `CALENDAR_PERMISSION_STATUS`  | calendar.ts  | invoke                                           |
 | `CALENDAR_DISCONNECT`         | calendar.ts  | invoke                                           |
@@ -63,6 +63,6 @@ Existing `CalendarPublication` and `CalendarUiState` channels carry the optional
 - Never open URLs without branded Meet URL / opener allowlist
 - Never push to renderer without checking `win.isDestroyed()`
 - Never use raw `webContents.send()` — always use `typedSend()` from `shared.ts`
-- Handlers return `Result` values or calendar error objects. They do not throw `AppError` or raw strings
+- Handlers return `Result` values or calendar error objects. They do not throw `AppError` or raw strings. `APP_JOIN_MEETING` turns an exception into a fixed error text, because the original can hold a URL or token
 - Never trust preload-side branded payload typing in fire-and-forget handlers; re-validate and re-brand at main (e.g. `asEventId` on `ALERT_DISMISSED`)
 - Never open meeting URLs with raw `shell.openExternal` — use `graph.opener` / `graph.join.byId`
