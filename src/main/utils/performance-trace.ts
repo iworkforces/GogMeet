@@ -18,6 +18,7 @@ export const PERF_TRACE_OPERATIONS = [
   "calendar-poll",
   "scheduler-plan",
   "tray-rebuild",
+  "tray-request",
   "startup-phase",
   "probe-terminal",
   "alert-lifecycle",
@@ -55,6 +56,31 @@ export const PERF_TRACE_STARTUP_PHASES = [
 
 export type PerfTraceStartupPhase = (typeof PERF_TRACE_STARTUP_PHASES)[number];
 
+/**
+ * One store call each. `auth` is the file with the Google sign-in: the report refuses rows that
+ * contain the usual word for it.
+ */
+export const PERF_TRACE_STORAGE_PHASES = [
+  "auth-save",
+  "auth-load",
+  "cache-save",
+  "cache-load",
+] as const;
+
+export type PerfTraceStoragePhase = (typeof PERF_TRACE_STORAGE_PHASES)[number];
+
+/** What the tray probe asked for: a calendar signal, which the tray may skip, or a forced rebuild. */
+export const PERF_TRACE_TRAY_PHASES = ["signal", "forced"] as const;
+
+export type PerfTraceTrayPhase = (typeof PERF_TRACE_TRAY_PHASES)[number];
+
+/** Operations whose rows must say which phase they are. No other row may carry a phase. */
+const PHASES_BY_OPERATION: Partial<Record<PerfTraceOperation, readonly string[]>> = {
+  "startup-phase": PERF_TRACE_STARTUP_PHASES,
+  "safe-storage": PERF_TRACE_STORAGE_PHASES,
+  "tray-request": PERF_TRACE_TRAY_PHASES,
+};
+
 export const PERF_TRACE_ERROR_CLASSES = [
   "timeout",
   "abort",
@@ -86,8 +112,8 @@ export interface PerfTraceRecordBase {
   readonly platform: string;
   readonly arch: string;
   readonly powerMode: PerfTracePowerMode;
-  /** Required when operation is startup-phase. */
-  readonly phase?: PerfTraceStartupPhase;
+  /** Required when operation is startup-phase, safe-storage or tray-request. */
+  readonly phase?: PerfTraceStartupPhase | PerfTraceStoragePhase | PerfTraceTrayPhase;
   /** probe-terminal only: accepted data rows (excludes terminal). */
   readonly acceptedRows?: number;
   /** probe-terminal only: dropped data rows after caps. */
@@ -152,8 +178,10 @@ function isErrorClass(value: string): value is PerfTraceErrorClass {
   return (PERF_TRACE_ERROR_CLASSES as readonly string[]).includes(value);
 }
 
-function isStartupPhase(value: string): value is PerfTraceStartupPhase {
-  return (PERF_TRACE_STARTUP_PHASES as readonly string[]).includes(value);
+function isPhaseOf(operation: PerfTraceOperation, phase: string | undefined): boolean {
+  const phases = PHASES_BY_OPERATION[operation];
+  if (phases === undefined) return phase === undefined;
+  return phase !== undefined && phases.includes(phase);
 }
 
 function isOutcome(value: string): value is PerfTraceOutcome {
@@ -169,30 +197,44 @@ function estimateSerializedBytes(record: PerfTraceRecord): number {
   return Buffer.byteLength(JSON.stringify(record), "utf8") + 1;
 }
 
-/** Approximate terminal row size so we can reserve capacity before accepting data rows. */
-function terminalReservationBytes(): number {
-  const sample: PerfTraceRecord = {
-    version: PERF_TRACE_VERSION,
-    operation: "probe-terminal",
-    outcome: "ok",
-    startMs: 0,
-    durationMs: 0,
-    platform: "darwin",
-    arch: "arm64",
-    powerMode: "unknown",
-    acceptedRows: MAX_PERF_TRACE_ROWS,
-    droppedRows: MAX_PERF_TRACE_ROWS,
-    acceptedBytes: MAX_PERF_TRACE_SERIALIZED_BYTES,
-    droppedBytes: MAX_PERF_TRACE_SERIALIZED_BYTES,
-  };
-  return estimateSerializedBytes(sample);
-}
+/**
+ * Bytes kept free for the closing row and its line break. Drop counters have no cap of their own,
+ * so the size assumes the longest whole numbers they can reach.
+ */
+export const PERF_TRACE_TERMINAL_RESERVE_BYTES: number = estimateSerializedBytes({
+  version: PERF_TRACE_VERSION,
+  operation: "probe-terminal",
+  outcome: "ok",
+  startMs: 0,
+  durationMs: 0,
+  platform: process.platform,
+  arch: process.arch,
+  powerMode: "unknown",
+  acceptedRows: MAX_PERF_TRACE_ROWS,
+  droppedRows: Number.MAX_SAFE_INTEGER,
+  acceptedBytes: MAX_PERF_TRACE_SERIALIZED_BYTES,
+  droppedBytes: Number.MAX_SAFE_INTEGER,
+});
 
-const TERMINAL_RESERVE_BYTES = terminalReservationBytes();
+/**
+ * Whether one more data row fits, with the closing row still to come.
+ * Exported for tests; `perfTrace` always applies the published limits.
+ */
+export function perfTraceRowFits(
+  held: { readonly rows: number; readonly bytes: number },
+  rowBytes: number,
+  limits: { readonly maxRows: number; readonly maxBytes: number },
+): boolean {
+  if (held.rows >= limits.maxRows) return false;
+  return held.bytes + rowBytes + PERF_TRACE_TERMINAL_RESERVE_BYTES <= limits.maxBytes;
+}
 
 export type PerfTraceInput =
   | {
-      operation: Exclude<PerfTraceOperation, "startup-phase" | "probe-terminal">;
+      operation: Exclude<
+        PerfTraceOperation,
+        "startup-phase" | "safe-storage" | "tray-request" | "probe-terminal"
+      >;
       outcome: PerfTraceOutcome;
       errorClass?: PerfTraceErrorClass;
       startMs: number;
@@ -210,6 +252,24 @@ export type PerfTraceInput =
       durationMs: number;
       count?: number;
       bytes?: number;
+      powerMode?: PerfTracePowerMode;
+    }
+  | {
+      operation: "safe-storage";
+      phase: PerfTraceStoragePhase;
+      outcome: PerfTraceOutcome;
+      startMs: number;
+      durationMs: number;
+      powerMode?: PerfTracePowerMode;
+    }
+  | {
+      operation: "tray-request";
+      phase: PerfTraceTrayPhase;
+      outcome: PerfTraceOutcome;
+      startMs: number;
+      durationMs: number;
+      /** Meetings the menu is asked to show. */
+      count: number;
       powerMode?: PerfTracePowerMode;
     }
   | {
@@ -252,13 +312,8 @@ function appendPerfTrace(input: PerfTraceInput): void {
     if (!ALLOWED_INPUT_KEYS.has(key)) return;
   }
 
-  if (input.operation === "startup-phase") {
-    if (!("phase" in input) || typeof input.phase !== "string" || !isStartupPhase(input.phase)) {
-      return;
-    }
-  } else if ("phase" in input && input.phase !== undefined) {
-    return;
-  }
+  const phase = "phase" in input ? input.phase : undefined;
+  if (!isPhaseOf(input.operation, phase)) return;
 
   // Narrowed: not probe-terminal after early return above.
   const dataInput = input;
@@ -287,15 +342,14 @@ function appendPerfTrace(input: PerfTraceInput): void {
     platform: process.platform,
     arch: process.arch,
     powerMode,
-    ...(dataInput.operation === "startup-phase" ? { phase: dataInput.phase } : {}),
+    ...(phase !== undefined ? { phase } : {}),
   };
 
   const rowBytes = estimateSerializedBytes(record);
-  const rowCapReached = records.length >= MAX_PERF_TRACE_ROWS;
-  const byteCapReached =
-    acceptedSerializedBytes + rowBytes + TERMINAL_RESERVE_BYTES > MAX_PERF_TRACE_SERIALIZED_BYTES;
+  const held = { rows: records.length, bytes: acceptedSerializedBytes };
+  const limits = { maxRows: MAX_PERF_TRACE_ROWS, maxBytes: MAX_PERF_TRACE_SERIALIZED_BYTES };
 
-  if (rowCapReached || byteCapReached) {
+  if (!perfTraceRowFits(held, rowBytes, limits)) {
     droppedRows += 1;
     droppedBytes += rowBytes;
     return;
