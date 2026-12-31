@@ -42,3 +42,7 @@ export function defaultCalendarUiState(): CalendarUiState {
 
 /** User-facing copy for the limited (live partial) phase. */
 export const CALENDAR_LIMITED_COPY = "Some calendars could not be refreshed";
+
+/** Shown when macOS refuses access. Short, because the tray shows 80 characters of an error. */
+export const CALENDAR_DENIED_MACOS_COPY =
+  "Allow GogMeet in System Settings > Privacy & Security > Calendars.";
