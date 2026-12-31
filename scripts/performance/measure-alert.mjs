@@ -5,20 +5,21 @@
  * Usage: bun run perf:alert -- --output-dir <dir>
  * Optional: GOGMEET_APP_PATH=/path/to/packaged/binary
  */
-import { join } from "node:path";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { isMainScript } from "../entrypoint.mjs";
 import {
-  percentile,
-  coefficientOfVariation,
-  writeReceiptJson,
-  exitCodeFromProbeResult,
-  exitCodeForNativeOutcome,
+  blocked,
+  protocolFailure,
+  rejectedByThreshold,
+  resolveOutputDir,
+  retained,
+  summarizeDurations,
+  writeOutcomeReceipt,
 } from "./helpers/stats.mjs";
-import {
-  createProbeUserDataDir,
-  cleanupProbeUserDataDir,
-  launchPackagedProbe,
-} from "./helpers/packaged-probe.mjs";
+import { readTraceRows, runProbe } from "./helpers/packaged-probe.mjs";
+
+/** Alerts that were shown and dismissed, per sequence. A probe that ended early leaves fewer. */
+export const MIN_ALERT_SAMPLES = 20;
 
 export function syntheticAlertPayload(seed) {
   return {
@@ -45,150 +46,72 @@ export function timeVariant(variant, cycles) {
 }
 
 export function parseAlertTrace(jsonlText) {
-  const lines = String(jsonlText)
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const reuse = [];
-  const destroyBetween = [];
-  let hasTerminal = false;
-  for (const line of lines) {
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      return { ok: false, reason: "malformed-jsonl" };
-    }
-    if (row.operation === "probe-terminal") {
-      hasTerminal = true;
-      continue;
-    }
-    if (row.operation !== "alert-lifecycle") continue;
-    if (!Number.isFinite(row.durationMs)) continue;
-    if (row.count === 2) destroyBetween.push(row.durationMs);
-    else reuse.push(row.durationMs);
+  const trace = readTraceRows(jsonlText);
+  if (!trace.ok) return trace;
+  const durationsOf = (sequence) =>
+    trace.rows
+      .filter((row) => row.operation === "alert-lifecycle" && row.count === sequence)
+      .map((row) => row.durationMs)
+      .filter(Number.isFinite);
+  const reuse = durationsOf(1);
+  const destroyBetween = durationsOf(2);
+  if (reuse.length === 0 && destroyBetween.length === 0) return protocolFailure("no-alert-rows");
+  // One sequence alone cannot be compared with anything.
+  if (reuse.length === 0 || destroyBetween.length === 0) {
+    return protocolFailure("missing-alert-sequence");
   }
-  if (!hasTerminal) return { ok: false, reason: "missing-terminal" };
-  if (reuse.length === 0 && destroyBetween.length === 0) {
-    return { ok: false, reason: "no-alert-rows" };
+  if (reuse.length < MIN_ALERT_SAMPLES) return protocolFailure("insufficient-alert-samples:reuse");
+  if (destroyBetween.length < MIN_ALERT_SAMPLES) {
+    return protocolFailure("insufficient-alert-samples:destroy-between");
   }
   return { ok: true, reuse, destroyBetween };
 }
 
 export function evaluateAlertRetained(reuseStats, destroyStats) {
-  if (!reuseStats || !destroyStats) return { ok: false, reason: "missing-stats" };
   const p50Improve =
     destroyStats.p50 > 0 ? (destroyStats.p50 - reuseStats.p50) / destroyStats.p50 : 0;
   const p50Abs = destroyStats.p50 - reuseStats.p50;
-  if (p50Improve < 0.2 || p50Abs < 25) return { ok: false, reason: "p50-improvement" };
-  if (reuseStats.cv != null && reuseStats.cv >= 0.1) return { ok: false, reason: "cv" };
-  return { ok: true };
+  if (p50Improve < 0.2 || p50Abs < 25) return rejectedByThreshold("p50-improvement");
+  if (reuseStats.cv != null && reuseStats.cv >= 0.1) return rejectedByThreshold("cv");
+  return retained("thresholds-met");
 }
 
 function stats(durations) {
-  const sorted = [...durations].sort((a, b) => a - b);
-  return {
-    sampleCount: durations.length,
-    p50: percentile(sorted, 50),
-    p95: percentile(sorted, 95),
-    cv: coefficientOfVariation(durations),
-  };
-}
-
-function parseArgs(argv) {
-  let outputDir = join(
-    process.cwd(),
-    ".omo/evidence/gogmeet-performance-stability-hardening/task-9-alert",
-  );
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--output-dir" && argv[i + 1]) {
-      outputDir = argv[i + 1];
-      i++;
-    }
-  }
-  return { outputDir };
+  const { sampleCount, p50, p95, coefficientOfVariation: cv } = summarizeDurations(durations);
+  return { sampleCount, p50, p95, cv };
 }
 
 async function main() {
-  const { outputDir } = parseArgs(process.argv.slice(2));
-  mkdirSync(outputDir, { recursive: true });
+  const outputDir = resolveOutputDir(
+    process.argv.slice(2),
+    "gogmeet-performance-stability-hardening/task-9-alert",
+  );
   const appPath = process.env["GOGMEET_APP_PATH"];
-  const hostPlatform = process.platform;
-  const hostArch = process.arch;
+  const conclude = (outcome, details) =>
+    writeOutcomeReceipt(outputDir, "alert-lifecycle", outcome, {
+      hostPlatform: process.platform,
+      hostArch: process.arch,
+      artifactArch: process.arch,
+      ...details,
+    });
 
-  if (!appPath || !existsSync(appPath)) {
-    writeReceiptJson(outputDir, {
-      experiment: "alert-lifecycle",
-      status: "blocked",
-      reason: "native-runner-unavailable",
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch: hostArch,
-      nativeExecuted: false,
-    });
-    return 0;
-  }
+  if (!appPath || !existsSync(appPath)) return conclude(blocked("native-runner-unavailable"));
 
-  const userDataDir = createProbeUserDataDir();
-  try {
-    const result = await launchPackagedProbe({
-      electronPath: appPath,
-      mode: "alert",
-      userDataDir,
-      outputDir,
-      timeoutMs: 120_000,
-    });
-    if (result.status !== "ok" || !result.tracePath) {
-      const status = result.status === "blocked" ? "blocked" : "rejected";
-      writeReceiptJson(outputDir, {
-        experiment: "alert-lifecycle",
-        status,
-        reason: result.status,
-        productChange: "none",
-        hostPlatform,
-        hostArch,
-        artifactArch: hostArch,
-        nativeExecuted: result.status !== "blocked",
-      });
-      return exitCodeFromProbeResult(result, status, result.status);
-    }
-    const parsed = parseAlertTrace(readFileSync(result.tracePath, "utf8"));
-    if (!parsed.ok) {
-      writeReceiptJson(outputDir, {
-        experiment: "alert-lifecycle",
-        status: "rejected",
-        reason: parsed.reason,
-        productChange: "none",
-        nativeExecuted: true,
-        hostPlatform,
-        hostArch,
-        artifactArch: hostArch,
-      });
-      return exitCodeForNativeOutcome(parsed.reason);
-    }
-    const reuseStats = stats(parsed.reuse);
-    const destroyStats = stats(parsed.destroyBetween);
-    const retained = evaluateAlertRetained(reuseStats, destroyStats);
-    writeReceiptJson(outputDir, {
-      experiment: "alert-lifecycle",
-      status: retained.ok ? "retained" : "rejected",
-      reason: retained.ok ? "thresholds-met" : retained.reason,
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch: hostArch,
-      nativeExecuted: true,
-      hideReuse: reuseStats,
-      destroyBetween: destroyStats,
-    });
-    return 0;
-  } finally {
-    cleanupProbeUserDataDir(userDataDir);
-  }
+  const parsed = await runProbe({
+    electronPath: appPath,
+    mode: "alert",
+    outputDir,
+    timeoutMs: 120_000,
+    parse: parseAlertTrace,
+  });
+  if (!parsed.ok) return conclude(parsed);
+
+  const hideReuse = stats(parsed.reuse);
+  const destroyBetween = stats(parsed.destroyBetween);
+  return conclude(evaluateAlertRetained(hideReuse, destroyBetween), { hideReuse, destroyBetween });
 }
 
-if (process.argv[1]?.endsWith("measure-alert.mjs")) {
+if (isMainScript(import.meta.url)) {
   main()
     .then((code) => process.exit(typeof code === "number" ? code : 0))
     .catch((err) => {
