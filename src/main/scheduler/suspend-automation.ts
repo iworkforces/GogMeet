@@ -1,5 +1,6 @@
 /**
- * Suspend automatic scheduler work for degraded calendar data (partial/offline).
+ * Suspend automatic scheduler work when the calendar can no longer back it: partial or
+ * offline data, denied access, or a disconnect.
  * Cancels browser/alert/title/countdown/in-meeting timers and balances sleep blockers
  * while leaving lastKnownEvents untouched for display and explicit joins.
  */
@@ -47,5 +48,5 @@ export function suspendAutomation(runtime: SchedulerRuntime): void {
   state.inMeetingDirty = true;
   resolveActiveTitleEvent(runtime);
 
-  console.debug("[scheduler] Suspended automation for degraded calendar result");
+  console.debug("[scheduler] Suspended automation");
 }
