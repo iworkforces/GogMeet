@@ -80,7 +80,7 @@
     "check:swift-package-layout": "node scripts/check-swift-package-layout.mjs",
     "guardrails": "node scripts/guardrails-scan.mjs",
     "guardrails:self-test": "node scripts/guardrails-scan.mjs --self-test",
-    "guardrails:tests": "vitest run -c vitest.workspace.ts --project main tests/main/guardrails-security.test.ts tests/main/browser-window.test.ts tests/main/google-token-store.test.ts tests/main/offline-cache.test.ts tests/main/join-meeting.test.ts tests/main/calendar-refresh-coordinator.test.ts tests/main/scheduler-poll.test.ts tests/main/performance-trace.test.ts --project scripts tests/scripts/guardrails-scan.test.ts tests/scripts/performance-report.test.ts",
+    "guardrails:tests": "vitest run -c vitest.workspace.ts --project main tests/main/guardrails-security.test.ts tests/main/browser-window.test.ts tests/main/google-token-store.test.ts tests/main/offline-cache.test.ts tests/main/join-meeting.test.ts tests/main/calendar-refresh-coordinator.test.ts tests/main/scheduler-poll.test.ts tests/main/performance-trace.test.ts --project scripts tests/scripts/guardrails-scan.test.ts tests/scripts/performance-report.test.ts tests/scripts/performance-fingerprint.test.ts",
     "clean": "rimraf lib dist",
     "lint": "eslint src/ --cache",
     "format:check": "prettier --check \"src/**/*.{ts,css}\"",
