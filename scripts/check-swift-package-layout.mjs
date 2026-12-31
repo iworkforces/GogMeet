@@ -1,45 +1,43 @@
 /**
- * Lightweight packaging layout check (no notarization): both Darwin Swift sources
- * exist on disk and electron-builder.yml packs + asarUnpacks them.
- * Run: node scripts/check-swift-package-layout.mjs
+ * Packaging layout check for the macOS calendar helper: both Swift sources exist,
+ * and electron-builder.yml packs them (`files`) and keeps them outside the asar
+ * archive (`asarUnpack`), where swiftc can read them.
+ * Run: node scripts/check-swift-package-layout.mjs [config]
  */
 
 import { readFile, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { SWIFT_SOURCES } from "./swift-helper-package.mjs";
+
+const PACKAGING_LISTS = ["files", "asarUnpack"];
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const eventSource = join(root, "src/main/googlemeet-events.swift");
-const identitySource = join(root, "src/main/swift/event-occurrence-identity.swift");
-const builderYml = join(root, "electron-builder.yml");
+const configPath = process.argv[2] ?? join(root, "electron-builder.yml");
 
-async function requireFile(path) {
-  const s = await stat(path);
-  if (!s.isFile()) throw new Error(`Not a file: ${path}`);
+// js-yaml is a dependency of electron-updater, not of this package.
+const updaterRequire = createRequire(createRequire(import.meta.url).resolve("electron-updater"));
+const yaml = updaterRequire("js-yaml");
+
+for (const source of SWIFT_SOURCES) {
+  const path = join(root, source);
+  if (!(await stat(path)).isFile()) throw new Error(`Not a file: ${path}`);
 }
 
-const eventRel = "src/main/googlemeet-events.swift";
-const identityRel = "src/main/swift/event-occurrence-identity.swift";
+const config = yaml.load(await readFile(configPath, "utf8"), { filename: configPath });
 
-await requireFile(eventSource);
-await requireFile(identitySource);
-const yml = await readFile(builderYml, "utf8");
-for (const rel of [eventRel, identityRel]) {
-  if (!yml.includes(rel)) {
-    throw new Error(`electron-builder.yml must list ${rel} under files and asarUnpack`);
-  }
+const missing = PACKAGING_LISTS.flatMap((list) => {
+  const entries = config?.[list];
+  return SWIFT_SOURCES.filter((source) => !Array.isArray(entries) || !entries.includes(source)).map(
+    (source) => `${configPath}: ${list} does not list ${source}`,
+  );
+});
+
+if (missing.length > 0) {
+  console.error(missing.join("\n"));
+  process.exitCode = 1;
+} else {
+  console.log("ok: files and asarUnpack list both Swift sources");
 }
-
-// Dual-source hash formula smoke over real sources (identity + "\\n" + events).
-const { createHash } = await import("node:crypto");
-const identity = await readFile(identitySource);
-const events = await readFile(eventSource);
-const dual = createHash("sha256")
-  .update(Buffer.concat([identity, Buffer.from("\n"), events]))
-  .digest("hex");
-const single = createHash("sha256").update(events).digest("hex");
-if (dual === single) {
-  throw new Error("Unexpected: dual-source hash equals events-only hash");
-}
-
-console.log("ok: Swift package layout + dual-source hash formula");
