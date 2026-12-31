@@ -2,7 +2,7 @@
  * Wall-clock display horizon timer.
  *
  * Arms a single timeout for the next moment when upcoming-meeting membership
- * or coarse relative labels may change (start/end boundaries). On fire, notifies
+ * or coarse relative labels may change (start/end boundaries, midnight). On fire, notifies
  * registered listeners so tray/popover can re-evaluate with Date.now() without
  * requiring calendar content to change.
  *
@@ -11,9 +11,8 @@
 
 import type { MeetingEvent } from "../../domain/entities/meeting-event.js";
 import { nextDisplayHorizonMs } from "../../domain/services/meeting-time.js";
-
-/** Max delay for setTimeout arm (24h). Longer horizons re-arm after fire or list update. */
-const MAX_HORIZON_DELAY_MS = 24 * 60 * 60 * 1000;
+import { startOfTomorrow } from "../../domain/services/time.js";
+import { systemLog } from "../utils/log.js";
 
 export type DisplayHorizonListener = () => void;
 
@@ -33,23 +32,24 @@ function notifyListeners(): void {
     try {
       listener();
     } catch (err) {
-      console.error("[display-horizon] listener error:", err);
+      systemLog.error("display-tick-failed", { error: err });
     }
   }
 }
 
 function armFromCached(nowMs: number = Date.now()): void {
   clearTimer();
-  const nextMs = nextDisplayHorizonMs(lastEvents, nowMs);
-  if (nextMs === null) return;
+  if (lastEvents.length === 0) return;
 
-  const delay = Math.min(Math.max(0, nextMs - nowMs), MAX_HORIZON_DELAY_MS);
+  // At local midnight a listed meeting moves from Tomorrow to Today, or out of "Completed today".
+  const midnightMs = startOfTomorrow().getTime();
+  const tickMs = Math.min(nextDisplayHorizonMs(lastEvents, nowMs) ?? midnightMs, midnightMs);
   timer = setTimeout(() => {
     timer = null;
     notifyListeners();
     // Re-arm for the subsequent boundary (if any).
     armFromCached(Date.now());
-  }, delay);
+  }, tickMs - nowMs);
 }
 
 /**
