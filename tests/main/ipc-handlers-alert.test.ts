@@ -59,6 +59,8 @@ describe("registerAlertHandlers", () => {
       setAlwaysOnTop: vi.fn(),
       setVisibleOnAllWorkspaces: vi.fn(),
       setSize: vi.fn(),
+      setContentSize: vi.fn(),
+      removeMenu: vi.fn(),
       once: vi.fn(),
       on: vi.fn(),
     }.As<BrowserWindow>();

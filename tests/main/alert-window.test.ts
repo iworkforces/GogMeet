@@ -1,15 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+const platform = vi.hoisted(() => ({ darwin: true }));
+vi.mock("../../src/main/platform/os.js", () => ({
+  isDarwin: () => platform.darwin,
+  isWin32: () => !platform.darwin,
+}));
+
+const mockSend = vi.hoisted(() => vi.fn());
+
 // Mock electron before importing alert-window — must use function keyword for constructor
 vi.mock("electron", () => {
-  const mockSend = vi.fn();
   const mockLoadURL = vi.fn().mockResolvedValue(undefined);
   const mockLoadFile = vi.fn().mockResolvedValue(undefined);
   const mockSetSize = vi.fn();
-  const mockShow = vi.fn();
   const mockHide = vi.fn();
   const mockClose = vi.fn();
-  const mockDestroy = vi.fn();
   const mockIsDestroyed = vi.fn(() => false);
   const mockIsVisible = vi.fn(() => true);
   const mockSetAlwaysOnTop = vi.fn();
@@ -17,20 +22,28 @@ vi.mock("electron", () => {
   function MockBrowserWindow(this: Record<string, unknown>) {
     this.loadURL = mockLoadURL;
     this.loadFile = mockLoadFile;
-    this.show = mockShow;
+    this.show = vi.fn();
+    this.showInactive = vi.fn();
+    this.isFocused = vi.fn(() => false);
     this.hide = mockHide;
     this.close = mockClose;
-    this.destroy = mockDestroy;
+    this.destroy = vi.fn();
     this.setSize = mockSetSize;
+    this.setContentSize = vi.fn();
+    this.removeMenu = vi.fn();
     this.setAlwaysOnTop = mockSetAlwaysOnTop;
     this.setVisibleOnAllWorkspaces = vi.fn();
     this.isDestroyed = mockIsDestroyed;
     this.isVisible = mockIsVisible;
+    const pageHandlers = new Map<string, (...args: unknown[]) => void>();
+    this._pageHandlers = pageHandlers;
     this.webContents = {
       send: mockSend,
       executeJavaScript: vi.fn().mockResolvedValue(300),
       isDestroyed: vi.fn(() => false),
-      on: vi.fn(),
+      on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
+        pageHandlers.set(event, cb);
+      }),
       setWindowOpenHandler: vi.fn(),
     };
     // Capture handlers without invoking — allows deferred firing for race condition tests
@@ -59,10 +72,12 @@ let showAlertPresentation: typeof import("../../src/main/windows/alert-window.js
 let destroyAlertWindow: typeof import("../../src/main/windows/alert-window.js").destroyAlertWindow;
 let captureAlertPresentation: typeof import("../../src/main/windows/alert-window.js").captureAlertPresentation;
 let handleAlertDismissal: typeof import("../../src/main/windows/alert-window.js").handleAlertDismissal;
+let authorizeAlertJoinCompletion: typeof import("../../src/main/windows/alert-window.js").authorizeAlertJoinCompletion;
 import { BrowserWindow, app } from "electron";
 import type { IsoUtc } from "../../src/domain/entities/brand.js";
 import type { MeetingEvent } from "../../src/domain/entities/meeting-event.js";
 import { createMockEvent } from "../helpers/test-utils.js";
+import { captureLog } from "../helpers/main-log.js";
 
 function makeEvent(overrides: Partial<MeetingEvent> = {}): MeetingEvent {
   return createMockEvent({ id: "test-1", ...overrides });
@@ -123,9 +138,38 @@ function fireEvent(win: Record<string, unknown>, eventName: string): void {
   }
 }
 
+/** How long a page may take for each step before its window is replaced. */
+const PAGE_LIMIT_MS = 10_000;
+
+/** How long an unanswered alert keeps the window while another one waits. */
+const MIN_DISPLAY_MS = 10_000;
+
+/** Deliver a webContents event to the handler the production code installed. */
+function firePage(win: Record<string, unknown>, eventName: string, ...args: unknown[]): void {
+  const handler = win._pageHandlers.As<Map<string, (...args: unknown[]) => void>>().get(eventName);
+  if (!handler) throw new Error(`No ${eventName} handler`);
+  handler({}, ...args);
+}
+
+/** Let a window finish loading and settle everything that needs no waiting. */
+async function present(win: Record<string, unknown>): Promise<void> {
+  fireEvent(win, "ready-to-show");
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+function scripts(win: Record<string, unknown>): ReturnType<typeof vi.fn> {
+  return win.webContents.As<{ executeJavaScript: ReturnType<typeof vi.fn> }>().executeJavaScript;
+}
+
+/** Meeting IDs in the order their alerts reached a page. */
+function sentIds(): string[] {
+  return mockSend.mock.calls.map(([, wire]) => wire.payload.id);
+}
+
 describe("alert-window", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    platform.darwin = true;
     vi.resetModules();
     vi.useFakeTimers();
     delete process.env.VITE_DEV_SERVER_URL;
@@ -134,6 +178,7 @@ describe("alert-window", () => {
     destroyAlertWindow = alertWindow.destroyAlertWindow;
     captureAlertPresentation = alertWindow.captureAlertPresentation;
     handleAlertDismissal = alertWindow.handleAlertDismissal;
+    authorizeAlertJoinCompletion = alertWindow.authorizeAlertJoinCompletion;
   });
 
   afterEach(() => {
@@ -149,6 +194,26 @@ describe("alert-window", () => {
       fireEvent(win, "anonymous-close");
       expect(dismiss).not.toHaveBeenCalled();
       expect(win.hide).not.toHaveBeenCalled();
+    });
+
+    it("closes for real only while an update is being installed", async () => {
+      const { setUpdateInstalling } = await import("../../src/main/windows/update-install.js");
+      const dismiss = vi.fn();
+      showAlertPresentation(makeEvent({ id: "updating" }), dismiss, undefined, () => true);
+      const win = getWindow(1);
+      const close = win._onHandlers.As<Map<string, (event: unknown) => void>>().get("close")!;
+
+      setUpdateInstalling(true);
+      const event = { preventDefault: vi.fn() };
+      close(event);
+      expect(event.preventDefault).not.toHaveBeenCalled();
+      // The native close destroys the window; that is no answer to the alert.
+      fireEvent(win, "closed");
+      expect(dismiss).not.toHaveBeenCalled();
+
+      setUpdateInstalling(false);
+      close(event);
+      expect(event.preventDefault).toHaveBeenCalledOnce();
     });
 
     it("creates a new BrowserWindow on first call", () => {
@@ -671,14 +736,14 @@ describe("alert-window", () => {
       showAlert(makeEvent({ id: "own-c" }));
       expect(BrowserWindow).toHaveBeenCalledTimes(1);
 
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
       expect(BrowserWindow).toHaveBeenCalledTimes(1);
       expect(mockSend).toHaveBeenCalledWith("alert:show", alertWireMatches({ id: "own-b" }));
 
       // Dismiss B → C
       mockSend.mockClear();
       fireEvent(win, "dismiss");
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
       expect(mockSend).toHaveBeenCalledWith("alert:show", alertWireMatches({ id: "own-c" }));
     });
 
@@ -758,14 +823,14 @@ describe("alert-window", () => {
       fireEvent(win, "dismiss");
       // Concurrent same-uid reschedule while B is reserved (bumps generation).
       showAlert(makeEvent({ id: "race-a", startDate: startA2 }));
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
 
       // Reschedule presentation must still be considered showing (no false free slot).
       expect(BrowserWindow).toHaveBeenCalledTimes(1);
       // B remains queued; dismiss rescheduled A to drain B.
       mockSend.mockClear();
       fireEvent(win, "dismiss");
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
       expect(mockSend).toHaveBeenCalledWith("alert:show", alertWireMatches({ id: "race-b" }));
     });
 
@@ -829,7 +894,7 @@ describe("alert-window", () => {
       showAlertPresentation({ ...event, title: "third" }, vi.fn(), undefined, () => true);
 
       const send = (win.webContents as { send: ReturnType<typeof vi.fn> }).send;
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(0);
       expect(send).not.toHaveBeenCalledWith("alert:show", alertWireMatches({ title: "third" }));
       fireEvent(win, "ready-to-show");
       await vi.runAllTimersAsync();
@@ -910,7 +975,7 @@ describe("alert-window", () => {
       await Promise.resolve();
       expect(send).not.toHaveBeenCalledWith("alert:show", alertWireMatches({ id: "behind" }));
       finishNewHeight(320);
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
 
       expect(send).toHaveBeenCalledWith("alert:show", alertWireMatches({ title: "new" }));
       expect(win.show).toHaveBeenCalledTimes(1);
@@ -947,7 +1012,7 @@ describe("alert-window", () => {
       );
 
       fireEvent(win, "dismiss");
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
 
       expect(send).toHaveBeenCalledWith(
         "alert:show",
@@ -958,7 +1023,7 @@ describe("alert-window", () => {
       fireEvent(win, "dismiss");
       expect(oldDismiss).not.toHaveBeenCalled();
       expect(newDismiss).toHaveBeenCalledOnce();
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
       expect(send).toHaveBeenCalledWith("alert:show", alertWireMatches({ id: "third" }));
     });
 
@@ -1218,11 +1283,424 @@ describe("alert-window", () => {
         alertWireMatches({ id: "behind" }),
       );
       resolveNew(320);
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(1);
       expect((win.webContents as { send: ReturnType<typeof vi.fn> }).send).not.toHaveBeenCalledWith(
         "alert:show",
         alertWireMatches({ id: "behind" }),
       );
+    });
+  });
+
+  describe("window size", () => {
+    async function presentWithHeight(height: unknown): Promise<Record<string, unknown>> {
+      showAlert(makeEvent({ id: "sized" }));
+      const win = getWindow(1);
+      win.setSize = vi.fn();
+      win.setContentSize = vi.fn();
+      scripts(win).mockResolvedValue(height);
+      await present(win);
+      return win;
+    }
+
+    it("applies the height to the content area on Windows, without a menu bar", async () => {
+      platform.darwin = false;
+      const win = await presentWithHeight(371);
+      expect(win.setContentSize).toHaveBeenCalledExactlyOnceWith(500, 371, false);
+      expect(win.setSize).not.toHaveBeenCalled();
+      expect(win.removeMenu).toHaveBeenCalledOnce();
+    });
+
+    it("applies the height to the whole window on macOS", async () => {
+      const win = await presentWithHeight(371);
+      expect(win.setSize).toHaveBeenCalledExactlyOnceWith(500, 371, false);
+      expect(win.setContentSize).not.toHaveBeenCalled();
+      expect(win.removeMenu).not.toHaveBeenCalled();
+    });
+
+    it("falls back to the full height when the page has none to report", async () => {
+      const win = await presentWithHeight(0);
+      expect(win.setSize).toHaveBeenCalledExactlyOnceWith(500, 480, false);
+      expect(win.show).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe("broken page", () => {
+    it("shows the next queued alert in a new window when the page dies on screen", async () => {
+      const lines = captureLog();
+      const dismiss = vi.fn();
+      showAlertPresentation(
+        makeEvent({ id: "crash-a", title: "Secret merger" }),
+        dismiss,
+        undefined,
+        () => true,
+      );
+      showAlert(makeEvent({ id: "crash-b" }));
+      showAlert(makeEvent({ id: "crash-c" }));
+      const dead = getWindow(1);
+      await present(dead);
+
+      firePage(dead, "render-process-gone", { reason: "oom", exitCode: 5 });
+      expect(dead.__forceDestroy).toBe(true);
+      expect(dead.destroy).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+      await present(getWindow(2));
+
+      expect(sentIds()).toEqual(["crash-a", "crash-b"]);
+      expect(dismiss).not.toHaveBeenCalled();
+      expect(lines).toEqual(["[error] (window) page-lost part=alert reason=oom"]);
+
+      // The slot and the rest of the queue work on in the replacement.
+      fireEvent(getWindow(2), "dismiss");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sentIds()).toEqual(["crash-a", "crash-b", "crash-c"]);
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+    });
+
+    it("replaces a window whose page died while hidden at the next alert", async () => {
+      showAlert(makeEvent({ id: "hidden-a" }));
+      const dead = getWindow(1);
+      await present(dead);
+      fireEvent(dead, "dismiss");
+
+      firePage(dead, "render-process-gone", { reason: "crashed", exitCode: 5 });
+      expect(dead.destroy).toHaveBeenCalledOnce();
+      expect(BrowserWindow).toHaveBeenCalledTimes(1);
+
+      showAlert(makeEvent({ id: "hidden-b" }));
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(BrowserWindow).mock.calls[1]![0]!.webPreferences).toMatchObject({
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      });
+      await present(getWindow(2));
+      expect(sentIds()).toEqual(["hidden-a", "hidden-b"]);
+    });
+
+    it("keeps a reserved alert when the page dies before the handoff runs", async () => {
+      showAlert(makeEvent({ id: "reserved-a" }));
+      showAlert(makeEvent({ id: "reserved-b" }));
+      const dead = getWindow(1);
+      await present(dead);
+      fireEvent(dead, "dismiss");
+      firePage(dead, "render-process-gone", { reason: "crashed", exitCode: 5 });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+      await present(getWindow(2));
+      expect(sentIds()).toEqual(["reserved-a", "reserved-b"]);
+    });
+
+    it("tries a failed load once more, then releases the slot", async () => {
+      const dismiss = vi.fn();
+      showAlertPresentation(makeEvent({ id: "load-a" }), dismiss, undefined, () => true);
+      showAlert(makeEvent({ id: "load-b" }));
+      const failLoad = (win: Record<string, unknown>): void =>
+        firePage(win, "did-fail-load", -6, "ERR_FILE_NOT_FOUND", "file:///alert.html", true);
+
+      failLoad(getWindow(1));
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+      // Electron still reports the failed page as ready.
+      fireEvent(getWindow(1), "ready-to-show");
+      expect(sentIds()).toEqual([]);
+
+      failLoad(getWindow(2));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(BrowserWindow).toHaveBeenCalledTimes(3);
+      await present(getWindow(3));
+      expect(sentIds()).toEqual(["load-b"]);
+      expect(dismiss).not.toHaveBeenCalled();
+    });
+
+    it("ignores a cancelled navigation and a failed subframe", async () => {
+      showAlert(makeEvent({ id: "still-fine" }));
+      const win = getWindow(1);
+      firePage(win, "did-fail-load", -3, "ERR_ABORTED", "file:///alert.html", true);
+      firePage(win, "did-fail-load", -6, "ERR_FILE_NOT_FOUND", "file:///frame.html", false);
+      await present(win);
+      expect(BrowserWindow).toHaveBeenCalledTimes(1);
+      expect(sentIds()).toEqual(["still-fine"]);
+    });
+
+    it("stops waiting for a window that never becomes ready", async () => {
+      showAlert(makeEvent({ id: "never-a" }));
+      showAlert(makeEvent({ id: "never-b" }));
+      await vi.advanceTimersByTimeAsync(PAGE_LIMIT_MS - 1);
+      expect(BrowserWindow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+
+      // The second silent window ends the attempt instead of starting a third.
+      await vi.advanceTimersByTimeAsync(PAGE_LIMIT_MS + 1);
+      expect(BrowserWindow).toHaveBeenCalledTimes(3);
+      await present(getWindow(3));
+      expect(sentIds()).toEqual(["never-b"]);
+    });
+
+    it("moves to a new window when the height never comes back", async () => {
+      showAlert(makeEvent({ id: "mute" }));
+      const hung = getWindow(1);
+      scripts(hung).mockReturnValue(new Promise(() => undefined));
+      await present(hung);
+      expect(hung.show).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(PAGE_LIMIT_MS);
+      expect(hung.destroy).toHaveBeenCalledOnce();
+      await present(getWindow(2));
+      expect(sentIds()).toEqual(["mute", "mute"]);
+      expect(getWindow(2).show).toHaveBeenCalledOnce();
+    });
+
+    it("moves to a new window when the old card cannot be cleared", async () => {
+      showAlert(makeEvent({ id: "clear-a" }));
+      const hung = getWindow(1);
+      await present(hung);
+      fireEvent(hung, "dismiss");
+      scripts(hung).mockReturnValue(new Promise(() => undefined));
+
+      showAlert(makeEvent({ id: "clear-b" }));
+      await vi.advanceTimersByTimeAsync(PAGE_LIMIT_MS);
+      await present(getWindow(2));
+      expect(sentIds()).toEqual(["clear-a", "clear-b"]);
+    });
+
+    it("retries when a dying page rejects the measurement before it is reported gone", async () => {
+      showAlert(makeEvent({ id: "dying" }));
+      const dead = getWindow(1);
+      scripts(dead).mockRejectedValue(new Error("Render frame was disposed"));
+      await present(dead);
+      expect(dead.show).not.toHaveBeenCalled();
+      firePage(dead, "render-process-gone", { reason: "crashed", exitCode: 5 });
+
+      await present(getWindow(2));
+      expect(sentIds()).toEqual(["dying", "dying"]);
+      expect(getWindow(2).show).toHaveBeenCalledOnce();
+    });
+
+    it("does not retry an alert that may no longer be shown", async () => {
+      let eligible = true;
+      showAlertPresentation(makeEvent({ id: "revoked" }), vi.fn(), undefined, () => eligible);
+      eligible = false;
+      firePage(getWindow(1), "render-process-gone", { reason: "crashed", exitCode: 5 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(BrowserWindow).toHaveBeenCalledTimes(1);
+      showAlert(makeEvent({ id: "after-revoked" }));
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+    });
+
+    it("ignores late events from a replaced window", async () => {
+      showAlert(makeEvent({ id: "late-a" }));
+      const old = getWindow(1);
+      await present(old);
+      firePage(old, "render-process-gone", { reason: "crashed", exitCode: 5 });
+      showAlert(makeEvent({ id: "late-b" }));
+      const current = getWindow(2);
+      await present(current);
+
+      firePage(old, "render-process-gone", { reason: "crashed", exitCode: 5 });
+      fireEvent(old, "closed");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+      expect(
+        captureAlertPresentation(current.webContents.As<import("electron").WebContents>(), {
+          id: current.__alertUid.As<import("../../src/domain/entities/brand.js").EventId>(),
+          epoch: current.__alertGeneration.As<number>(),
+        }),
+      ).not.toBeNull();
+    });
+  });
+
+  describe("taking turns", () => {
+    const NOW = Date.parse("2026-05-11T09:55:00Z");
+
+    beforeEach(() => {
+      vi.setSystemTime(NOW);
+    });
+
+    function startsIn(id: string, ms: number): MeetingEvent {
+      return makeEvent({ id, startDate: new Date(NOW + ms).toISOString() });
+    }
+
+    function originOf(win: Record<string, unknown>) {
+      const origin = captureAlertPresentation(
+        win.webContents.As<import("electron").WebContents>(),
+        {
+          id: win.__alertUid.As<import("../../src/domain/entities/brand.js").EventId>(),
+          epoch: win.__alertGeneration.As<number>(),
+        },
+      );
+      if (!origin) throw new Error("No current presentation");
+      return origin;
+    }
+
+    /** Let the current turn run out and the next alert settle on screen. */
+    async function nextTurn(): Promise<void> {
+      await vi.advanceTimersByTimeAsync(MIN_DISPLAY_MS + 1);
+    }
+
+    it("alternates two unanswered alerts in one window without dismissing either", async () => {
+      const dismissA = vi.fn();
+      const dismissB = vi.fn();
+      showAlertPresentation(startsIn("turn-a", 300_000), dismissA, undefined, () => true);
+      showAlertPresentation(startsIn("turn-b", 330_000), dismissB, undefined, () => true);
+      const win = getWindow(1);
+      await present(win);
+
+      await vi.advanceTimersByTimeAsync(MIN_DISPLAY_MS - 1);
+      expect(sentIds()).toEqual(["turn-a"]);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(sentIds()).toEqual(["turn-a", "turn-b"]);
+      await nextTurn();
+      expect(sentIds()).toEqual(["turn-a", "turn-b", "turn-a"]);
+
+      expect(BrowserWindow).toHaveBeenCalledTimes(1);
+      expect(dismissA).not.toHaveBeenCalled();
+      expect(dismissB).not.toHaveBeenCalled();
+      const epochs = mockSend.mock.calls.map(([, wire]) => wire.epoch);
+      expect(new Set(epochs).size).toBe(3);
+    });
+
+    it("brings three alerts round in order", async () => {
+      for (const id of ["a", "b", "c"]) showAlert(startsIn(id, 300_000));
+      await present(getWindow(1));
+      for (let turn = 0; turn < 5; turn++) await nextTurn();
+      expect(sentIds()).toEqual(["a", "b", "c", "a", "b", "c"]);
+    });
+
+    it("stops repeating an alert once its meeting has started", async () => {
+      showAlert(startsIn("soon", 15_000));
+      showAlert(startsIn("later", 600_000));
+      const win = getWindow(1);
+      await present(win);
+      await nextTurn();
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(sentIds()).toEqual(["soon", "later"]);
+      expect(originOf(win).id).toBe("later");
+    });
+
+    it("shows both alerts once when their common start passes during the first", async () => {
+      showAlert(startsIn("same-a", 5_000));
+      showAlert(startsIn("same-b", 5_000));
+      await present(getWindow(1));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sentIds()).toEqual(["same-a", "same-b"]);
+    });
+
+    it("keeps a lone alert up and gives way at once when another arrives later", async () => {
+      showAlert(startsIn("lone", 900_000));
+      const win = getWindow(1);
+      await present(win);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(sentIds()).toEqual(["lone"]);
+      expect(win.hide).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      showAlert(startsIn("arrives", 900_000));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sentIds()).toEqual(["lone", "arrives"]);
+    });
+
+    it("keeps the window when the waiting alert may not be shown", async () => {
+      let eligible = false;
+      showAlert(startsIn("stays", 300_000));
+      showAlertPresentation(startsIn("quiet", 300_000), vi.fn(), undefined, () => eligible);
+      const win = getWindow(1);
+      await present(win);
+      await nextTurn();
+      expect(win.hide).not.toHaveBeenCalled();
+      expect(originOf(win).id).toBe("stays");
+
+      // The next one to queue up starts the turns again.
+      eligible = true;
+      showAlert(startsIn("third", 300_000));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sentIds()).toEqual(["stays", "quiet"]);
+    });
+
+    it("ignores a click on an alert that has just given way", async () => {
+      const dismissA = vi.fn();
+      const dismissB = vi.fn();
+      const cancel = vi.fn();
+      showAlertPresentation(startsIn("click-a", 300_000), dismissA, undefined, () => true);
+      showAlertPresentation(startsIn("click-b", 300_000), dismissB, undefined, () => true);
+      const win = getWindow(1);
+      await present(win);
+      const originA = originOf(win);
+      const click = (origin: typeof originA): void => {
+        handleAlertDismissal(origin, "begin", cancel);
+        handleAlertDismissal(origin, "finish", cancel);
+      };
+
+      // Between the end of the turn and the handoff.
+      vi.advanceTimersByTime(MIN_DISPLAY_MS);
+      click(originA);
+      await vi.advanceTimersByTimeAsync(1);
+      // And with the next alert on screen.
+      click(originA);
+      expect(cancel).not.toHaveBeenCalled();
+      expect(dismissA).not.toHaveBeenCalled();
+      expect(sentIds()).toEqual(["click-a", "click-b"]);
+
+      click(originOf(win));
+      expect(cancel).toHaveBeenCalledExactlyOnceWith("click-b");
+      expect(dismissB).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sentIds()).toEqual(["click-a", "click-b", "click-a"]);
+      expect(dismissA).not.toHaveBeenCalled();
+    });
+
+    it("finishes a dismissal that began just before the turn ended", async () => {
+      const dismiss = vi.fn();
+      showAlertPresentation(startsIn("begun", 300_000), dismiss, undefined, () => true);
+      showAlert(startsIn("next", 300_000));
+      const win = getWindow(1);
+      await present(win);
+      handleAlertDismissal(originOf(win), "begin", vi.fn());
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(dismiss).toHaveBeenCalledOnce();
+      expect(sentIds()).toEqual(["begun", "next"]);
+    });
+
+    it("does not bring back an alert whose join succeeded after it gave way", async () => {
+      showAlert(startsIn("joining", 300_000));
+      showAlert(startsIn("other", 300_000));
+      const win = getWindow(1);
+      await present(win);
+      const joining = originOf(win);
+      await nextTurn();
+      authorizeAlertJoinCompletion(joining);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sentIds()).toEqual(["joining", "other"]);
+      expect(originOf(win).id).toBe("other");
+    });
+
+    it.each([
+      ["leaves the keyboard with another app", false],
+      ["keeps the keyboard when the alert already had it", true],
+    ])("%s when an alert comes round again", async (_name, focused) => {
+      showAlert(startsIn("focus-a", 300_000));
+      showAlert(startsIn("focus-b", 300_000));
+      const win = getWindow(1);
+      win.isFocused.As<ReturnType<typeof vi.fn>>().mockReturnValue(focused);
+      await present(win);
+      await nextTurn();
+      expect(win.show).toHaveBeenCalledTimes(2);
+      expect(win.showInactive).not.toHaveBeenCalled();
+      await nextTurn();
+      expect(win.show).toHaveBeenCalledTimes(focused ? 3 : 2);
+      expect(win.showInactive).toHaveBeenCalledTimes(focused ? 0 : 1);
+    });
+
+    it("stops the turns when the window is destroyed", async () => {
+      showAlert(startsIn("gone-a", 300_000));
+      showAlert(startsIn("gone-b", 300_000));
+      await present(getWindow(1));
+      destroyAlertWindow();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sentIds()).toEqual(["gone-a"]);
+      expect(BrowserWindow).toHaveBeenCalledTimes(1);
     });
   });
 });
