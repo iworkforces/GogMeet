@@ -6,36 +6,21 @@ import {
   cancelTitleCountdown,
   pruneCancelledEvents,
 } from "../title-countdown.js";
-import { cancelStaleEntries, clearInMeetingState } from "../state/index.js";
+import { cancelStaleEntries, clearInMeetingState, isInMeetingTitleActive } from "../state/index.js";
 import { resolveActiveInMeetingEvent, startInMeetingCountdown } from "../countdown.js";
 import type { ScheduleAction, SchedulePlan } from "../core/schedule-types.js";
 import type { SchedulerRuntime } from "../runtime.js";
 
-export interface InterpretOptions {
-  /** When true, timer callbacks no-op (poll epoch / generation abort). */
-  shouldAbort: () => boolean;
-}
-
 /**
  * Apply a pure SchedulePlan by mutating scheduler state and arming timers.
  */
-export function interpretSchedulePlan(
-  runtime: SchedulerRuntime,
-  plan: SchedulePlan,
-  options: InterpretOptions,
-): void {
-  const { shouldAbort } = options;
-
+export function interpretSchedulePlan(runtime: SchedulerRuntime, plan: SchedulePlan): void {
   for (const action of plan.actions) {
-    applyAction(runtime, action, shouldAbort);
+    applyAction(runtime, action);
   }
 }
 
-function applyAction(
-  runtime: SchedulerRuntime,
-  action: ScheduleAction,
-  shouldAbort: () => boolean,
-): void {
+function applyAction(runtime: SchedulerRuntime, action: ScheduleAction): void {
   const s = runtime.state;
 
   switch (action.type) {
@@ -58,7 +43,6 @@ function applyAction(
         action.event,
         action.delayMs,
         action.endMs,
-        shouldAbort,
         action.alertLeadMs,
         action.openAtMs,
       );
@@ -81,7 +65,6 @@ function applyAction(
       break;
 
     case "start-in-meeting":
-      s.alertOwners.delete(action.eventId);
       s.scheduledEventData.set(action.eventId, {
         title: action.title,
         meetUrl: action.meetUrl,
@@ -135,12 +118,13 @@ function applyAction(
       s.scheduledEventData.set(action.eventId, action.snapshot);
       break;
 
+    // The alert owner survives: a rename keeps the alert, and other changes send cancel-alert.
     case "update-snapshot":
-      s.alertOwners.delete(action.eventId);
       s.scheduledEventData.set(action.eventId, action.snapshot);
       break;
 
     case "update-title-only": {
+      if (isInMeetingTitleActive(s)) break;
       const remaining = Math.ceil((action.startMs - Date.now()) / 60_000);
       if (remaining > 0) s.onTrayTitleUpdate?.(action.title, remaining);
       break;
