@@ -13,8 +13,8 @@ import {
 
 describe("renderBody", () => {
   // Pin time so relative-time labels and isTomorrow() are deterministic.
-  // 2026-06-15T10:00:00Z → a Monday morning, not near midnight.
-  const FIXED_NOW = new Date("2026-06-15T10:00:00Z").getTime();
+  // Monday 15 June 2026 at 10:00 local time: hours of the same local day on both sides in any zone.
+  const FIXED_NOW = new Date(2026, 5, 15, 10).getTime();
   const COMPLETE_PROVENANCE: CalendarProvenance = {
     source: "live",
     completeness: "complete",
@@ -229,7 +229,8 @@ describe("renderBody", () => {
     it("escapes special characters in meeting titles", () => {
       const event = createMockEvent({
         id: asTestEventId("evt-xss"),
-        title: '<img src=x onerror="alert(1)"> & "Quoted"',
+        // Short enough to stay whole: a longer title is cut in the visible text.
+        title: '<b onclick="x">&"Q"',
         startDate: asTestIsoUtc(isoFromNow(30)),
         endDate: asTestIsoUtc(isoFromNow(60)),
       });
@@ -239,10 +240,8 @@ describe("renderBody", () => {
         COMPLETE_PROVENANCE,
       );
 
-      expect(html).toContain("&lt;img src=x onerror=");
-      expect(html).toContain("&amp;");
-      expect(html).toContain("&quot;Quoted&quot;");
-      expect(html).not.toContain('<img src=x onerror="alert(1)">');
+      expect(html).toContain("&lt;b onclick=&quot;x&quot;&gt;&amp;&quot;Q&quot;</");
+      expect(html).not.toContain("<b onclick");
     });
 
     it("renders auto-join badge for events with meetUrl that are not all-day", () => {
@@ -586,7 +585,7 @@ describe("renderBody", () => {
         expect(html).not.toContain("Yesterday Meeting");
         expect(html).not.toContain("Overnight Call");
         expect(html).toContain("Tomorrow Meeting");
-        // overnight ended already relative to FIXED_NOW (10:00 UTC) — still excluded by day bounds
+        // overnight ended already relative to FIXED_NOW (10:00 local) — still excluded by day bounds
         // tomorrow is upcoming — not history
         expect(html).not.toContain("Completed today");
       });
@@ -687,6 +686,52 @@ describe("renderBody", () => {
         expect(html).toContain("No URL Done");
         expect(html).toContain("Completed today");
         expect(html).not.toContain("btn-join");
+      });
+
+      // Zones where the local day and the UTC day differ at the moment that matters, so using the
+      // UTC day by mistake fails here even when the machine itself runs in UTC.
+      describe.each([
+        ["Pacific/Honolulu", 600],
+        ["Asia/Kolkata", -330],
+        ["UTC", 0],
+      ])("around local midnight in %s", (zone, minutesBehindUtc) => {
+        let localMidnight: number;
+
+        beforeEach(() => {
+          vi.stubEnv("TZ", zone);
+          expect(new Date(2026, 5, 15).getTimezoneOffset()).toBe(minutesBehindUtc);
+          localMidnight = new Date(2026, 5, 15).getTime();
+          vi.setSystemTime(new Date(2026, 5, 15, 10));
+        });
+
+        afterEach(() => {
+          vi.unstubAllEnvs();
+        });
+
+        function historyWith(startMinutes: number, endMinutes: number): string {
+          const event = createMockEvent({
+            title: "Late Call",
+            startDate: asTestIsoUtc(isoFromNow(startMinutes, localMidnight)),
+            endDate: asTestIsoUtc(isoFromNow(endMinutes, localMidnight)),
+          });
+          return renderBody(
+            { type: "has-events", events: [event] },
+            createMockSettings({ showCompletedTodayMeetings: true }),
+            COMPLETE_PROVENANCE,
+          );
+        }
+
+        it("leaves out a meeting that ended shortly before midnight", () => {
+          const html = historyWith(-30, -5);
+          expect(html).not.toContain("Late Call");
+          expect(html).toContain("All done for today!");
+        });
+
+        it("lists a meeting that ended shortly after midnight", () => {
+          const html = historyWith(1, 5);
+          expect(html).toContain("Late Call");
+          expect(html).toContain("Completed today");
+        });
       });
     });
 
