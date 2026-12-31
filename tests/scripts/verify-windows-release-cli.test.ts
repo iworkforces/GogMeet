@@ -3,13 +3,19 @@ import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { expectedWindowsArtifacts } from "../../scripts/verify-windows-release.mjs";
+import {
+  expectedWindowsArtifacts,
+  expectedWindowsBlockmaps,
+} from "../../scripts/verify-windows-release.mjs";
 
-describe("Windows release CLI signing environment", () => {
+const optionalChecks = ["REQUIRE_WIN_SIGN", "REQUIRE_UPDATER_YML", "GOOGLE_OAUTH_CLIENT_ID"];
+
+describe("Windows release CLI environment", () => {
   it.each([
-    ["absent", false],
-    ["required", true],
-  ])("uses native signing only when REQUIRE_WIN_SIGN is %s", (_name, required) => {
+    ["no optional check", {}, null],
+    ["native signing", { REQUIRE_WIN_SIGN: "1" }, expectedWindowsArtifacts("9.8.7")[0]],
+    ["the baked client ID", { GOOGLE_OAUTH_CLIENT_ID: "marker-id" }, "win-unpacked"],
+  ])("runs %s when the environment asks for it", (_name, requested, failure) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "gogmeet-win-release-cli-")));
     try {
       const scripts = join(root, "scripts");
@@ -19,6 +25,7 @@ describe("Windows release CLI signing environment", () => {
       const version = "9.8.7";
       writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module", version }));
       for (const name of [
+        "entrypoint.mjs",
         "verify-windows-release.mjs",
         "windows-latest-yml-verifier.mjs",
         "windows-authenticode-verifier.mjs",
@@ -28,10 +35,15 @@ describe("Windows release CLI signing environment", () => {
       for (const name of expectedWindowsArtifacts(version)) {
         writeFileSync(join(dist, name), Buffer.alloc(2048));
       }
-      const { REQUIRE_WIN_SIGN: _sign, REQUIRE_UPDATER_YML: _yml, ...environment } = process.env;
+      for (const name of expectedWindowsBlockmaps(version)) {
+        writeFileSync(join(dist, name), "blockmap");
+      }
+      const environment = Object.fromEntries(
+        Object.entries(process.env).filter(([name]) => !optionalChecks.includes(name)),
+      );
 
       const child = spawnSync(process.execPath, [join(scripts, "verify-windows-release.mjs")], {
-        env: required ? { ...environment, REQUIRE_WIN_SIGN: "1" } : environment,
+        env: { ...environment, ...requested },
         encoding: "utf8",
         timeout: 20_000,
         maxBuffer: 16 * 1024,
@@ -39,10 +51,8 @@ describe("Windows release CLI signing environment", () => {
       });
 
       expect(child.error).toBeUndefined();
-      expect(child.status).toBe(required ? 1 : 0);
-      if (required) {
-        expect(child.stderr).toContain(expectedWindowsArtifacts(version)[0]);
-      }
+      expect(child.status).toBe(failure === null ? 0 : 1);
+      expect(child.stderr).toContain(failure ?? "");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

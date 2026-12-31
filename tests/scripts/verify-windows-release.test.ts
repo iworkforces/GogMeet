@@ -1,10 +1,11 @@
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mergeWindowsLatestYml } from "../../scripts/merge-windows-latest-yml.mjs";
 import {
   expectedWindowsArtifacts,
+  expectedWindowsBlockmaps,
   verifyWindowsReleaseInventory,
 } from "../../scripts/verify-windows-release.mjs";
 
@@ -41,6 +42,9 @@ describe("verify-windows-release", () => {
     for (const [name, contents] of fixtures) {
       writeFileSync(join(distDir, name), contents);
     }
+    for (const name of expectedWindowsBlockmaps(version)) {
+      writeFileSync(join(distDir, name), "blockmap");
+    }
     validYml = mergeWindowsLatestYml({ distDir, version }).yml;
   });
 
@@ -55,6 +59,32 @@ describe("verify-windows-release", () => {
       x64PortableName,
       arm64PortableName,
     ]);
+  });
+
+  it("lists a blockmap for each NSIS installer and none for portable builds", () => {
+    expect(expectedWindowsBlockmaps(version)).toEqual([
+      `${x64Name}.blockmap`,
+      `${arm64Name}.blockmap`,
+    ]);
+  });
+
+  it.each([`${x64Name}.blockmap`, `${arm64Name}.blockmap`])("rejects a missing %s", (name) => {
+    rmSync(join(distDir, name));
+
+    const result = verifyWindowsReleaseInventory({ distDir });
+
+    expect(result.ok).toBe(false);
+    expect(result.missing).toEqual([name]);
+    expect(result.message).toContain(name);
+  });
+
+  it.each([`${x64Name}.blockmap`, `${arm64Name}.blockmap`])("rejects an empty %s", (name) => {
+    writeFileSync(join(distDir, name), "");
+
+    const result = verifyWindowsReleaseInventory({ distDir });
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain(`${name} is empty`);
   });
 
   it("fails when inventory is incomplete", () => {
@@ -268,5 +298,44 @@ describe("verify-windows-release", () => {
     });
 
     expect(result.ok).toBe(false);
+  });
+
+  describe("baked Google client ID", () => {
+    const clientId = "1234-marker.apps.googleusercontent.com";
+    const folders = ["win-unpacked", "win-arm64-unpacked"];
+    const writeBundle = (folder: string, content: string): void => {
+      mkdirSync(join(distDir, folder, "resources"), { recursive: true });
+      writeFileSync(join(distDir, folder, "resources", "app.asar"), content);
+    };
+
+    it("accepts bundles of both architectures that contain it", () => {
+      for (const folder of folders) writeBundle(folder, `header "${clientId}" rest`);
+
+      expect(
+        verifyWindowsReleaseInventory({ distDir, googleOAuthClientId: ` ${clientId}\n` }),
+      ).toMatchObject({ ok: true });
+    });
+
+    it.each(folders)("rejects a %s bundle without it and does not print it", (folder) => {
+      for (const other of folders) writeBundle(other, `header "${clientId}" rest`);
+      writeBundle(folder, "header rest");
+
+      const result = verifyWindowsReleaseInventory({ distDir, googleOAuthClientId: clientId });
+
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain(join(folder, "resources", "app.asar"));
+      expect(result.message).not.toContain(clientId);
+    });
+
+    it("rejects a missing bundle", () => {
+      const result = verifyWindowsReleaseInventory({ distDir, googleOAuthClientId: clientId });
+
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain("win-unpacked");
+    });
+
+    it.each(["", "  "])("skips the check when the build had no client ID (%j)", (blank) => {
+      expect(verifyWindowsReleaseInventory({ distDir, googleOAuthClientId: blank }).ok).toBe(true);
+    });
   });
 });
