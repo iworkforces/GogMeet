@@ -8,6 +8,7 @@ vi.mock("electron", () => ({
   shell: { openExternal },
 }));
 
+import { captureLog } from "../helpers/main-log.js";
 import { createShellMeetingOpener } from "../../src/main/infrastructure/electron/shell-meeting-opener.js";
 
 describe("createShellMeetingOpener", () => {
@@ -25,19 +26,21 @@ describe("createShellMeetingOpener", () => {
 
   it("blocks disallowed host", async () => {
     const opener = createShellMeetingOpener();
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
     const result = await opener.open("https://evil.example/room");
     expect(result.ok).toBe(false);
     expect(openExternal).not.toHaveBeenCalled();
-    errSpy.mockRestore();
+    expect(lines).toEqual(["[error] (system) meeting-link-blocked"]);
   });
 
   it("returns error when shell.openExternal throws", async () => {
     openExternal.mockRejectedValue(new Error("no browser"));
     const opener = createShellMeetingOpener();
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
     const result = await opener.open("https://meet.google.com/abc-defg-hij");
     expect(result).toEqual({ ok: false, error: "no browser" });
-    errSpy.mockRestore();
+    expect(lines).toEqual([
+      "[error] (system) meeting-link-failed platform=google-meet error=Error message=[redacted]",
+    ]);
   });
 });
