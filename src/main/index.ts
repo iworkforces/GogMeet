@@ -8,6 +8,7 @@ import {
   loadWindowContent,
 } from "./utils/browser-window.js";
 import { platformWindowChrome } from "./utils/window-chrome.js";
+import { isUpdateInstalling } from "./windows/update-install.js";
 import { configureMainLogging, mainLog } from "./utils/log.js";
 import { isPerfTraceEnabled, perfTrace } from "./utils/performance-trace.js";
 
@@ -46,15 +47,15 @@ configureMainLogging();
 
 // === Process-level error handlers ===
 process.on("uncaughtException", (error: Error) => {
-  mainLog.error("Uncaught exception:", error);
+  mainLog.error("uncaught-exception", { error });
   if (app.isPackaged) {
     dialog.showErrorBox("Unexpected Error", error.message || "An unexpected error occurred.");
     app.exit(1);
   }
 });
 
-process.on("unhandledRejection", (reason: unknown, promise: Promise<unknown>) => {
-  mainLog.error("Unhandled rejection at:", promise, "reason:", reason);
+process.on("unhandledRejection", (reason: unknown) => {
+  mainLog.error("unhandled-rejection", { error: reason });
   // Do not exit on unhandled rejection - these are often recoverable
 });
 
@@ -92,6 +93,7 @@ function createWindow(): BrowserWindow {
 
   // Intercept close/minimize → hide to tray
   win.on("close", (event) => {
+    if (isUpdateInstalling()) return;
     event.preventDefault();
     win.hide();
     app.dock?.hide();
@@ -132,19 +134,18 @@ if (gotSingleInstanceLock) {
     // Private packaged measurement mode (GOGMEET_PERF_PROBE). Absent → normal product boot.
     const probeEnv = process.env["GOGMEET_PERF_PROBE"];
     if (typeof probeEnv === "string" && probeEnv.length > 0) {
-      const { preflightOrBlock, finalizeStartupProbe, runNamedProbeSurface } =
+      const { preflightOrBlock, runStartupProbe, runNamedProbeSurface } =
         await import("./app/performance-probe.js");
       const gate = preflightOrBlock();
       if (!gate.ok) {
-        const blockedReason = gate.result.status === "ok" ? "unknown" : gate.result.reason;
-        mainLog.error("[perf-probe] blocked:", blockedReason);
-        app.exit(gate.result.status === "blocked" ? 2 : 1);
+        mainLog.error("probe-blocked", { reason: gate.reason });
+        app.exit(2);
         return;
       }
       if (gate.mode === "startup") {
-        const tWin = performance.now();
-        mainWindow = createWindow();
-        if (isPerfTraceEnabled()) {
+        try {
+          const tWin = performance.now();
+          mainWindow = createWindow();
           perfTrace({
             operation: "startup-phase",
             phase: "window-create-load",
@@ -152,14 +153,16 @@ if (gotSingleInstanceLock) {
             startMs: tWin,
             durationMs: Math.max(0, performance.now() - tWin),
           });
-        }
-        try {
-          await initializeApp(mainWindow, { probeSafe: true });
-          finalizeStartupProbe(gate.userDataPath);
-          app.exit(0);
+          const result = await runStartupProbe(
+            gate.userDataPath,
+            initializeApp(mainWindow, { probeSafe: true }),
+          );
+          if (result.status !== "ok") {
+            mainLog.error("probe-failed", { reason: result.reason });
+          }
+          app.exit(result.status === "ok" ? 0 : 1);
         } catch (error: unknown) {
-          const err = error instanceof Error ? error : new Error(String(error));
-          mainLog.error("[perf-probe] startup failed:", err);
+          mainLog.error("probe-failed", { error });
           app.exit(1);
         }
         return;
@@ -182,7 +185,7 @@ if (gotSingleInstanceLock) {
     }
     initializeApp(mainWindow).catch((error: unknown) => {
       const err = error instanceof Error ? error : new Error(String(error));
-      console.error("[main] initializeApp failed:", err);
+      mainLog.error("startup-failed", { error });
       dialog.showErrorBox("GogMeet Startup Error", err.message);
       app.quit();
     });
@@ -196,7 +199,8 @@ if (gotSingleInstanceLock) {
   app.on("before-quit", () => {
     // Allow quit from tray menu
     shutdownApp();
-    if (mainWindow) {
+    // The updater closes every window before it quits.
+    if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.destroy();
     }
   });
