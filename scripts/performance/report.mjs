@@ -3,9 +3,11 @@
  * Aggregate opt-in perf trace JSONL into p50/p95/min/max/sampleCount.
  * Usage: bun run perf:report -- --fixture synthetic
  *        bun run perf:report -- --stdin < traces.jsonl
+ *        bun run perf:report -- --stdin --table < traces.jsonl
  */
 import { createInterface } from "node:readline";
 import { stdin as input } from "node:process";
+import { summarizeDurations } from "./helpers/stats.mjs";
 
 const OPERATIONS = new Set([
   "google-http",
@@ -13,6 +15,7 @@ const OPERATIONS = new Set([
   "calendar-poll",
   "scheduler-plan",
   "tray-rebuild",
+  "tray-request",
   "startup-phase",
   "probe-terminal",
   "alert-lifecycle",
@@ -45,13 +48,14 @@ const STARTUP_PHASES = new Set([
   "shell-egress",
 ]);
 
-const FORBIDDEN = /token|authorization|email|password|secret|title|description|meet\.google|pkce|verifier/i;
+/** Operations whose rows name their phase. The name becomes part of a group's name. */
+const PHASES = {
+  "startup-phase": STARTUP_PHASES,
+  "safe-storage": new Set(["auth-save", "auth-load", "cache-save", "cache-load"]),
+  "tray-request": new Set(["signal", "forced"]),
+};
 
-function percentile(sorted, p) {
-  if (sorted.length === 0) return null;
-  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
-  return sorted[Math.max(0, idx)];
-}
+const FORBIDDEN = /token|authorization|email|password|secret|title|description|meet\.google|pkce|verifier/i;
 
 function validateRow(row) {
   if (row === null || typeof row !== "object") return "not-object";
@@ -61,11 +65,10 @@ function validateRow(row) {
   if (!outcomes.has(row.outcome)) return "bad-outcome";
   if (!Number.isFinite(row.startMs) || !Number.isFinite(row.durationMs)) return "non-finite";
   if (row.durationMs < 0) return "negative-duration";
-  if (row.operation === "startup-phase") {
-    if (typeof row.phase !== "string" || !STARTUP_PHASES.has(row.phase)) {
-      return "bad-startup-phase";
-    }
-  }
+  // Becomes part of a group's name, so it must never carry text.
+  if (row.count !== undefined && !Number.isFinite(row.count)) return "bad-count";
+  const phases = PHASES[row.operation];
+  if (phases ? !phases.has(row.phase) : row.phase !== undefined) return "bad-phase";
   if (row.operation === "probe-terminal") {
     for (const k of ["acceptedRows", "droppedRows", "acceptedBytes", "droppedBytes"]) {
       if (!Number.isFinite(row[k]) || row[k] < 0) return "bad-terminal-meta";
@@ -77,26 +80,6 @@ function validateRow(row) {
     if (FORBIDDEN.test(key)) return "forbidden-key";
   }
   return null;
-}
-
-function summarize(durations) {
-  const sorted = [...durations].sort((a, b) => a - b);
-  return {
-    sampleCount: sorted.length,
-    min: sorted[0] ?? null,
-    max: sorted[sorted.length - 1] ?? null,
-    p50: percentile(sorted, 50),
-    p95: percentile(sorted, 95),
-  };
-}
-
-function coefficientOfVariation(durations) {
-  if (durations.length < 2) return null;
-  const mean = durations.reduce((a, b) => a + b, 0) / durations.length;
-  if (mean === 0) return null;
-  const variance =
-    durations.reduce((acc, d) => acc + (d - mean) ** 2, 0) / (durations.length - 1);
-  return Math.sqrt(variance) / mean;
 }
 
 async function readRowsFromStdin() {
@@ -135,51 +118,90 @@ function syntheticRows() {
   }));
 }
 
+/** Phases, storage operations, menu sizes and alert sequences are different measurements and get a group each. */
+function groupOf(row) {
+  if (row.phase !== undefined) return `${row.operation}/${row.phase}`;
+  const perCount = row.operation === "tray-rebuild" || row.operation === "alert-lifecycle";
+  return perCount && row.count !== undefined ? `${row.operation}/${row.count}` : row.operation;
+}
+
+/** Why a row is no measurement, or null if it is one. */
+function exclusionOf(row) {
+  if (row.operation === "probe-terminal") return "closing";
+  if (row.outcome === "not-exercised") return "notExercised";
+  if (row.outcome === "dropped") return "dropped";
+  // Says what the tray probe asked for. The rebuild that answers it has its own row.
+  if (row.operation === "tray-request") return "trayRequest";
+  const skipped = row.operation === "tray-rebuild" && row.count === 0 && row.durationMs === 0;
+  return skipped ? "skippedRebuild" : null;
+}
+
+/** Rows are written when an operation ends, so neither their order nor their start times matter. */
+function buildReport(rows) {
+  const groups = new Map();
+  const excludedRows = {
+    closing: 0,
+    notExercised: 0,
+    skippedRebuild: 0,
+    trayRequest: 0,
+    dropped: 0,
+  };
+  let droppedRows = 0;
+  for (const row of rows) {
+    const exclusion = exclusionOf(row);
+    if (exclusion !== null) {
+      excludedRows[exclusion] += 1;
+      if (exclusion === "closing") droppedRows += row.droppedRows;
+      continue;
+    }
+    const name = groupOf(row);
+    const group = groups.get(name) ?? { durations: [], errorCount: 0 };
+    groups.set(name, group);
+    if (row.outcome === "error") group.errorCount += 1;
+    else group.durations.push(row.durationMs);
+  }
+
+  const operations = {};
+  for (const [name, { durations, errorCount }] of groups) {
+    const summary = summarizeDurations(durations);
+    const cv = summary.coefficientOfVariation;
+    operations[name] = { ...summary, errorCount, varianceInvalid: cv !== null && cv >= 0.1 };
+  }
+  return { version: 1, operations, excludedRows, droppedRows };
+}
+
+/** Markdown for a review. */
+function formatTable({ operations, excludedRows, droppedRows }) {
+  const cell = (value) => (value === null ? "-" : value.toFixed(2));
+  const excluded = Object.entries(excludedRows).map(([kind, count]) => `${kind} ${count}`);
+  return [
+    "| Operation | Samples | Errors | min | p50 | p95 | max | CV |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...Object.entries(operations).map(
+      ([name, o]) =>
+        `| ${name} | ${o.sampleCount} | ${o.errorCount} | ${[o.min, o.p50, o.p95, o.max, o.coefficientOfVariation].map(cell).join(" | ")} |`,
+    ),
+    "",
+    `Times in ms. Excluded rows: ${excluded.join(", ")}. Rows dropped by the trace: ${droppedRows}.`,
+  ].join("\n");
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const fixtureIdx = args.indexOf("--fixture");
-  let rows;
-  if (fixtureIdx >= 0 && args[fixtureIdx + 1] === "synthetic") {
-    rows = syntheticRows();
-  } else {
-    rows = await readRowsFromStdin();
-  }
+  const rows =
+    fixtureIdx >= 0 && args[fixtureIdx + 1] === "synthetic"
+      ? syntheticRows()
+      : await readRowsFromStdin();
 
-  if (rows.length === 0) {
+  const report = buildReport(rows);
+  if (Object.keys(report.operations).length === 0) {
     console.error("[perf:report] no samples");
     process.exit(1);
   }
 
-  // Non-monotonic start check
-  for (let i = 1; i < rows.length; i++) {
-    if (rows[i].startMs < rows[i - 1].startMs) {
-      console.error("[perf:report] non-monotonic startMs");
-      process.exit(1);
-    }
-  }
-
-  const byOp = new Map();
-  for (const row of rows) {
-    const list = byOp.get(row.operation) ?? [];
-    list.push(row.durationMs);
-    byOp.set(row.operation, list);
-  }
-
-  const report = {
-    version: 1,
-    operations: {},
-  };
-  for (const [op, durations] of byOp) {
-    const stats = summarize(durations);
-    const cv = coefficientOfVariation(durations);
-    report.operations[op] = {
-      ...stats,
-      coefficientOfVariation: cv,
-      varianceInvalid: cv !== null && cv >= 0.1,
-    };
-  }
-
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  const text = args.includes("--table") ? formatTable(report) : JSON.stringify(report, null, 2);
+  process.stdout.write(`${text}\n`);
 }
 
 main().catch((err) => {
