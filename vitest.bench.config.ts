@@ -6,8 +6,10 @@ import { defineConfig } from "vitest/config";
  */
 export default defineConfig({
   test: {
-    include: ["tests/bench/**/*.bench.ts"],
+    // `vitest bench` turns benchmarks on and selects files by this list, not by `test.include`.
+    benchmark: { include: ["tests/bench/**/*.bench.ts"] },
     environment: "node",
-    // Vitest bench mode is enabled via `vitest bench`
+    // Vitest picks a reporter without the result table when it detects an agent's shell.
+    reporters: ["default"],
   },
 });
