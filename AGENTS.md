@@ -41,12 +41,12 @@ Skip `lib/`, `dist/`, `coverage/`, `node_modules/`. Subsystem rules live in chil
 | Refresh | `main/calendar/refresh-coordinator.ts` | `requestRefresh`; one queued follow-up |
 | Join / egress | `use-cases/join-meeting.ts`, `shell-meeting-opener.ts` | `graph.join.byId` |
 | Scheduler | `main/scheduler/facade.ts` | only external import; plan is pure |
-| Swift helper | `main/googlemeet-events.swift`, `main/swift/` | dual-source hash |
+| Swift helper | `main/googlemeet-events.swift`, `main/swift/` | dual-source hash; `scripts/swift-helper-package.mjs` builds the packaged one |
 | Tray / windows | `main/tray.ts`, `menu/`, `windows/` | coalesce vs sync force |
 | Settings UI | `renderer/settings/` | schema v3; canvas `#0d1117` |
 | Guardrails | `docs/security/permanent-guardrails.md` | `bun run guardrails` |
 | Which doc is current | `docs/AGENTS.md` | STATUS version can lag `package.json` |
-| Packaging | `electron-builder.yml`, `build/AGENTS.md` | per-arch Windows NSIS |
+| Packaging | `electron-builder.yml`, `build/AGENTS.md` | per-arch Windows NSIS; one prebuilt Swift helper per macOS app |
 
 ## CODE MAP
 
@@ -85,6 +85,7 @@ No TypeScript language server is configured, and no `codegraph_*` tool is connec
 
 - `as any`, `@ts-ignore`, empty `catch`, thrown raw strings.
 - `ipcMain.handle` / `webContents.send` outside `typedHandle` / `typedSend`.
+- `console.warn`, `console.error` or `electron-log` in `src/main` outside `utils/log.ts`.
 - Channels `scheduler:force-poll` and `calendar:events-updated`.
 - Windows lifecycle auto-OAuth. Deleting Google ciphertext on timeout, network, 429, 5xx, or storage errors.
 - Recompiling the Swift helper for exits 2/3/4, timeout, or stream overflow.
@@ -123,10 +124,10 @@ bun run verify:windows-release
 
 - Factory order: failed probe preflight throws; unpackaged `GOGMEET_CALENDAR_FIXTURE`; Darwin EventKit; every other OS uses Google.
 - `GOGMEET_PERF_PROBE` is `startup`, `tray`, `alert`, or `safe-storage`, and only in packaged lab runs.
-- Poll interval is 2 minutes on AC and 4 minutes on battery. `forcePoll({ reason: "user" })` skips the 10s coalesce. Power changes call `forcePoll({ reason: "power" })`.
+- Poll interval is 2 minutes on AC and 4 minutes on battery. `forcePoll({ reason: "user" })` skips the 10s coalesce. Power changes call `forcePoll({ reason: "power" })`. Resume and unlock call `forcePoll({ reason: "wake" })`, which retries after 10, 20 and 40 s until a result is complete.
 - `showTomorrowMeetings` force-polls with reason `user`. `showCompletedTodayMeetings` only rebuilds the tray. Timing keys restart the scheduler.
 - Quiet hours mute alerts and notifications. Auto-open still runs.
 - Updater install runs only when policy kind is `full` (macOS requires Developer ID). Releases URL is `iWorkforces/GogMeet`.
-- Beta tags come from pushes to `develop` (`vX.Y.Z-beta-N`). Official tags are `v${package.json.version}` from `main`.
+- Beta tags come from pushes to `develop` (`vX.Y.Z-beta.N`). Official tags are `v${package.json.version}` from `main`.
 - Vitest projects: `main`, `renderer`, `vertical`, `application`, `domain`, `shared`, `scripts`.
 - Protocol detail: `src/domain/AGENTS.md`, `src/main/calendar/AGENTS.md`, `src/main/scheduler/AGENTS.md`, `src/main/swift/AGENTS.md`, `scripts/AGENTS.md`, `.github/workflows/AGENTS.md`.
