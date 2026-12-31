@@ -3,8 +3,8 @@
  * Fixed filename under app.getPath("userData") only — never caller/env paths.
  */
 
-import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { unlinkSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 import {
   buildProbeTerminalRecord,
@@ -12,6 +12,7 @@ import {
   perfTraceToJsonl,
   _markTerminalFlushedForTests,
 } from "./performance-trace.js";
+import { writeSecureFileSync } from "./secure-fs.js";
 
 /** Fixed published filename under isolated probe userData. */
 export const PERF_TRACE_FILENAME = "gogmeet-perf-trace-v1.jsonl" as const;
@@ -42,7 +43,7 @@ export function getPerfTraceFilePath(userDataPath: string): string | null {
 
 /**
  * Synchronously flush the in-memory buffer to a fixed JSONL under userData.
- * Temp file in the same directory → fsync/close → rename. Idempotent.
+ * Replaced in one step through a temp file in the same directory. Idempotent.
  * Never throws into product paths; on failure leaves no accepted partial final file.
  */
 export function flushPerfTraceToUserData(userDataPath: string): {
@@ -64,8 +65,6 @@ export function flushPerfTraceToUserData(userDataPath: string): {
       return { ok: false, path: null, reason: "invalid-path" };
     }
 
-    const dir = resolve(userDataPath);
-    const tempPath = join(dir, `.${PERF_TRACE_FILENAME}.${process.pid}.tmp`);
     // Include terminal exactly once.
     const body = perfTraceToJsonl({ includeTerminal: true });
     // Ensure trailing newline for JSONL tools.
@@ -73,29 +72,13 @@ export function flushPerfTraceToUserData(userDataPath: string): {
       body.length > 0 ? `${body}\n` : `${JSON.stringify(buildProbeTerminalRecord())}\n`;
 
     try {
-      writeFileSync(tempPath, payload, { encoding: "utf8", flag: "w" });
-      try {
-        const fd = openSync(tempPath, "r");
-        try {
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-      } catch {
-        // fsync optional on some FS; rename still attempted.
-      }
-      renameSync(tempPath, target);
+      writeSecureFileSync(target, payload);
       flushCompleted = true;
       _markTerminalFlushedForTests();
       return { ok: true, path: target };
     } catch (err) {
       try {
-        unlinkSync(tempPath);
-      } catch {
-        // ignore temp cleanup failure
-      }
-      try {
-        // Do not leave a partial final file from a failed rename mid-write.
+        // An older trace must not pass for the one that failed.
         unlinkSync(target);
       } catch {
         // final may not exist
