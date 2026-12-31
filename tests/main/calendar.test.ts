@@ -7,22 +7,40 @@ import {
 } from "../../src/main/facades/calendar.js";
 import { resetCalendarProvider } from "../../src/main/calendar/factory.js";
 import { createDarwinEventKitProvider } from "../../src/main/calendar/providers/darwin-eventkit.js";
+import type { CalendarProvider } from "../../src/main/calendar/provider.js";
+import { CALENDAR_DENIED_MACOS_COPY } from "../../src/domain/entities/calendar-ui-state.js";
+import { SwiftHelperError } from "../../src/main/swift/event-validator.js";
+import { captureLog } from "../helpers/main-log.js";
 
-const { ensureBinaryMock, execFileAsyncMock, runSwiftHelperMock } = vi.hoisted(() => ({
+const {
+  childProcess,
+  clearBuildCooldownMock,
+  ensureBinaryMock,
+  isSwiftHelperReadyMock,
+  reviveDeniedMock,
+  reviveMock,
+  runSwiftHelperMock,
+} = vi.hoisted(() => ({
+  childProcess: { execFile: vi.fn(), spawn: vi.fn() },
+  clearBuildCooldownMock: vi.fn(),
   ensureBinaryMock: vi.fn().mockResolvedValue(undefined),
-  execFileAsyncMock: vi.fn(),
+  isSwiftHelperReadyMock: vi.fn().mockResolvedValue(true),
+  reviveDeniedMock: vi.fn(),
+  reviveMock: vi.fn(),
   runSwiftHelperMock: vi.fn(),
 }));
-vi.mock("node:child_process", async () => {
-  const { promisify } = await import("node:util");
-  const fn = Object.assign(vi.fn(), {
-    [promisify.custom]: execFileAsyncMock,
-  });
-  return { execFile: fn };
-});
+vi.mock("node:child_process", () => childProcess);
 vi.mock("../../src/main/swift/binary-manager.js", () => ({
-  runSwiftHelper: runSwiftHelperMock,
+  clearBuildCooldown: clearBuildCooldownMock,
   ensureBinary: ensureBinaryMock,
+  isSwiftHelperReady: isSwiftHelperReadyMock,
+  runSwiftHelper: runSwiftHelperMock,
+}));
+vi.mock("../../src/main/swift/calendar-watch-sidecar.js", () => ({
+  reviveDeniedWatchSidecar: reviveDeniedMock,
+  reviveWatchSidecar: reviveMock,
+  startWatchSidecar: vi.fn(),
+  stopWatchSidecar: vi.fn(),
 }));
 // Domain calendar uses the factory; force Darwin EventKit path in these tests.
 vi.mock("../../src/main/platform/os.js", () => ({
@@ -483,6 +501,15 @@ describe("parseEvents", () => {
 describe("getCalendarEventsResult diagnostics", () => {
   let calendarFacade: CalendarFacade;
 
+  /** A provider that knows about its access, so that its next helper run reads the events. */
+  async function providerWithAccess(): Promise<CalendarProvider> {
+    const provider = createDarwinEventKitProvider();
+    runSwiftHelperMock.mockResolvedValueOnce("full-access");
+    await provider.getPermissionStatus();
+    runSwiftHelperMock.mockClear();
+    return provider;
+  }
+
   beforeEach(() => {
     calendarFacade = createCalendarFacade();
     ensureBinaryMock.mockClear();
@@ -551,10 +578,11 @@ describe("getCalendarEventsResult diagnostics", () => {
         sentinels.notes,
       ),
     ].join("\n");
+    const provider = await providerWithAccess();
     runSwiftHelperMock.mockResolvedValueOnce(malformedOutput);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const lines = captureLog();
 
-    const result = await createDarwinEventKitProvider().getEvents(new AbortController().signal);
+    const result = await provider.getEvents(new AbortController().signal);
 
     const aggregate = {
       total: 5,
@@ -578,11 +606,13 @@ describe("getCalendarEventsResult diagnostics", () => {
       ],
       darwinPartialRefreshDiagnostics: aggregate,
     });
-    expect(warn.mock.calls).toEqual([[aggregate]]);
-    expect(JSON.stringify(warn.mock.calls)).not.toContain(sentinels.title);
-    expect(JSON.stringify(warn.mock.calls)).not.toContain(sentinels.email);
-    expect(JSON.stringify(warn.mock.calls)).not.toContain(sentinels.url);
-    expect(JSON.stringify(warn.mock.calls)).not.toContain(sentinels.notes);
+    expect(lines.toSorted()).toEqual([
+      "[warn] (calendar) records-failed part=duplicate-uid count=1",
+      "[warn] (calendar) records-failed part=invalid-id count=1",
+      "[warn] (calendar) records-failed part=invalid-iso count=1",
+      "[warn] (calendar) records-failed part=malformed-field-count count=1",
+      "[warn] (calendar) records-failed part=malformed-record count=1",
+    ]);
     expect(runSwiftHelperMock).toHaveBeenCalledTimes(1);
     expect(ensureBinaryMock).not.toHaveBeenCalled();
   });
@@ -590,6 +620,7 @@ describe("getCalendarEventsResult diagnostics", () => {
   it("returns a complete EventKit result without an aggregate warning for clean output", async () => {
     const start = isoFromNow(60);
     const end = isoFromNow(90);
+    const provider = await providerWithAccess();
     runSwiftHelperMock.mockResolvedValueOnce(
       makeSwiftLine(
         "evt-clean",
@@ -601,9 +632,9 @@ describe("getCalendarEventsResult diagnostics", () => {
         "false",
       ),
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const lines = captureLog();
 
-    const result = await createDarwinEventKitProvider().getEvents(new AbortController().signal);
+    const result = await provider.getEvents(new AbortController().signal);
 
     expect(result).toMatchObject({
       kind: "ok",
@@ -612,7 +643,7 @@ describe("getCalendarEventsResult diagnostics", () => {
       events: [{ id: "evt-clean", title: "Clean Event", startDate: start, endDate: end }],
     });
     expect("darwinPartialRefreshDiagnostics" in result).toBe(false);
-    expect(warn).not.toHaveBeenCalled();
+    expect(lines).toEqual([]);
     expect(runSwiftHelperMock).toHaveBeenCalledTimes(1);
     expect(ensureBinaryMock).not.toHaveBeenCalled();
   });
@@ -629,8 +660,9 @@ describe("getCalendarEventsResult diagnostics", () => {
       "Work",
       "false",
     );
-    runSwiftHelperMock.mockResolvedValueOnce(`${validLine}\nnot-json`);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    runSwiftHelperMock
+      .mockResolvedValueOnce("full-access")
+      .mockResolvedValueOnce(`${validLine}\nnot-json`);
 
     const result = await calendarFacade.getCalendarEventsResult();
     if (result.kind !== "ok") throw new Error("expected partial calendar result");
@@ -644,7 +676,6 @@ describe("getCalendarEventsResult diagnostics", () => {
       phase: "offline-cached",
       darwinPartialRefreshDiagnostics: null,
     });
-    warn.mockRestore();
   });
 });
 
@@ -716,78 +747,286 @@ describe("cleanDescription", () => {
   });
 });
 
-describe("requestCalendarPermission", () => {
+describe("calendar access on macOS", () => {
+  const LINE = makeSwiftLine(
+    "evt-access",
+    "Listed",
+    isoFromNow(60),
+    isoFromNow(90),
+    "https://meet.google.com/access",
+    "Work",
+    "false",
+  );
+  const denied = new SwiftHelperError("permission-denied", "calendar access denied", 2, "");
+  /** What the helper answers in each mode. The default is a Mac with access and one event. */
+  let answers: Record<"events" | "status" | "request-access", () => Promise<string>>;
   let calendarFacade: CalendarFacade;
+  let lines: string[];
+
+  /** The modes in which the helper has run, in order. */
+  function runs(): unknown[] {
+    return runSwiftHelperMock.mock.calls.map(([, mode]) => mode ?? "events");
+  }
 
   beforeEach(() => {
-    calendarFacade = createCalendarFacade();
-    execFileAsyncMock.mockReset();
+    for (const mock of [clearBuildCooldownMock, reviveMock, reviveDeniedMock, runSwiftHelperMock]) {
+      mock.mockReset();
+    }
+    isSwiftHelperReadyMock.mockReset().mockResolvedValue(true);
+    answers = {
+      events: async () => LINE,
+      status: async () => "full-access",
+      "request-access": async () => "full-access",
+    };
+    runSwiftHelperMock.mockImplementation((_signal, mode: keyof typeof answers = "events") =>
+      answers[mode](),
+    );
+    lines = captureLog();
     resetCalendarProvider();
-  });
-
-  it('returns "granted" when AppleScript succeeds', async () => {
-    execFileAsyncMock.mockResolvedValueOnce({ stdout: "Calendar1\nCalendar2", stderr: "" });
-
-    const result = await calendarFacade.requestCalendarPermission();
-    expect(result).toBe("granted");
-  });
-
-  it('returns "denied" when AppleScript throws', async () => {
-    execFileAsyncMock.mockRejectedValueOnce(new Error("execution error"));
-
-    const result = await calendarFacade.requestCalendarPermission();
-    expect(result).toBe("denied");
-  });
-});
-
-describe("getCalendarPermissionStatus", () => {
-  let calendarFacade: CalendarFacade;
-
-  beforeEach(() => {
     calendarFacade = createCalendarFacade();
-    execFileAsyncMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
     resetCalendarProvider();
+    // Neither AppleScript nor any other program answers for EventKit.
+    expect(childProcess.execFile).not.toHaveBeenCalled();
+    expect(childProcess.spawn).not.toHaveBeenCalled();
   });
 
-  it('returns "granted" when AppleScript succeeds', async () => {
-    execFileAsyncMock.mockResolvedValueOnce({ stdout: "Work", stderr: "" });
+  describe("status", () => {
+    it.each([
+      ["full-access", "granted"],
+      ["not-determined", "not-determined"],
+      ["denied", "denied"],
+      ["restricted", "denied"],
+      ["write-only", "denied"],
+    ])("reads %s as %s without asking", async (word, permission) => {
+      answers.status = async () => word;
 
-    const result = await calendarFacade.getCalendarPermissionStatus();
-    expect(result).toBe("granted");
+      expect(await calendarFacade.getCalendarPermissionStatus()).toBe(permission);
+      expect(runs()).toEqual(["status"]);
+    });
+
+    it("keeps the last known value while the helper is not built", async () => {
+      const provider = createDarwinEventKitProvider();
+      isSwiftHelperReadyMock.mockResolvedValue(false);
+      expect(await provider.getPermissionStatus()).toBe("not-determined");
+      expect(runs()).toEqual([]);
+
+      await provider.getEvents(new AbortController().signal);
+      runSwiftHelperMock.mockClear();
+      expect(await provider.getPermissionStatus()).toBe("granted");
+      expect(runs()).toEqual([]);
+    });
+
+    it.each([
+      ["the helper fails", () => Promise.reject(new Error("killed by signal SIGKILL"))],
+      ["EventKit has a state that this version does not know", async () => "unknown"],
+    ])("keeps the last known value when %s", async (_case, answer) => {
+      const provider = createDarwinEventKitProvider();
+      expect(await provider.getPermissionStatus()).toBe("granted");
+
+      answers.status = answer;
+
+      expect(await provider.getPermissionStatus()).toBe("granted");
+      expect(lines).toEqual(["[warn] (calendar) status-failed error=Error message=[redacted]"]);
+    });
   });
 
-  it('returns "denied" when error contains "not authorized"', async () => {
-    execFileAsyncMock.mockRejectedValueOnce(new Error("not authorized to access Calendar"));
+  describe("request", () => {
+    const asked = ["status", "request-access"];
 
-    const result = await calendarFacade.getCalendarPermissionStatus();
-    expect(result).toBe("denied");
+    beforeEach(() => {
+      answers.status = async () => "not-determined";
+    });
+
+    it.each([
+      ["full-access", "granted"],
+      ["denied", "denied"],
+    ])("reads the answer %s as %s", async (word, permission) => {
+      answers["request-access"] = async () => word;
+
+      expect(await calendarFacade.requestCalendarPermission()).toBe(permission);
+      expect(runs()).toEqual(asked);
+    });
+
+    it("lets macOS offer full access to somebody who gave write-only access", async () => {
+      answers.status = async () => "write-only";
+
+      expect(await calendarFacade.requestCalendarPermission()).toBe("granted");
+      expect(runs()).toEqual(asked);
+    });
+
+    it.each([
+      ["full-access", "granted"],
+      ["denied", "denied"],
+      ["restricted", "denied"],
+    ])("starts no dialog, which has no deadline, when macOS says %s", async (word, permission) => {
+      answers.status = async () => word;
+      answers["request-access"] = () => new Promise(() => undefined);
+
+      expect(await calendarFacade.requestCalendarPermission()).toBe(permission);
+      expect(runs()).toEqual(["status"]);
+    });
+
+    it("reads the events again once a calendar service that hung is back", async () => {
+      const provider = createDarwinEventKitProvider();
+      const { signal } = new AbortController();
+      const hung = "Swift helper timed out";
+      answers.status = () => Promise.reject(new Error(hung));
+      answers["request-access"] = () => new Promise(() => undefined);
+
+      expect(await provider.getPermissionStatus()).toBe("not-determined");
+      await expect(provider.requestPermission()).rejects.toThrow(hung);
+      expect(await provider.getEvents(signal)).toMatchObject({ kind: "err", error: hung });
+
+      answers.status = async () => "full-access";
+
+      expect(await provider.getEvents(signal)).toMatchObject({ kind: "ok" });
+      expect(runs()).toEqual(["status", "status", "status", "status", "events"]);
+    });
+
+    it("shows macOS wording after a refusal", async () => {
+      answers["request-access"] = async () => "denied";
+
+      await calendarFacade.requestCalendarPermission();
+
+      const { phase, lastError } = calendarFacade.getCalendarUiState();
+      expect({ phase, lastError }).toEqual({
+        phase: "error",
+        lastError: CALENDAR_DENIED_MACOS_COPY,
+      });
+    });
+
+    it("reports a failed helper build as an error, not as a refusal", async () => {
+      const failure = "Install the Xcode Command Line Tools";
+      answers.status = () => Promise.reject(new Error(failure));
+      answers.events = answers.status;
+      isSwiftHelperReadyMock.mockResolvedValue(false);
+
+      expect(await calendarFacade.requestCalendarPermission()).toBe("not-determined");
+      expect(calendarFacade.getCalendarUiState()).toMatchObject({
+        permission: "not-determined",
+        phase: "error",
+        lastError: failure,
+      });
+
+      const result = await calendarFacade.getCalendarEventsResult();
+      expect(result).toEqual({ kind: "err", error: failure, code: "unknown" });
+      expect(calendarFacade.getCalendarUiState()).toMatchObject({
+        permission: "not-determined",
+        lastError: failure,
+      });
+      expect(lines).toEqual([
+        "[error] (calendar) access-request-failed error=Error message=[redacted]",
+        "[warn] (calendar) events-failed error=Error message=[redacted]",
+      ]);
+    });
+
+    it("asks once for a click and a poll, and reads the events after the answer", async () => {
+      const answer = Promise.withResolvers<string>();
+      answers["request-access"] = () => answer.promise;
+      const provider = createDarwinEventKitProvider();
+
+      const click = provider.requestPermission();
+      const poll = provider.getEvents(new AbortController().signal);
+      const secondClick = provider.requestPermission();
+      await vi.waitFor(() => expect(runs()).toEqual(asked));
+      answer.resolve("full-access");
+
+      expect(await Promise.all([click, secondClick])).toEqual(["granted", "granted"]);
+      expect(await poll).toMatchObject({ kind: "ok", events: [{ id: "evt-access" }] });
+      expect(runs()).toEqual([...asked, "events"]);
+    });
+
+    it("leaves the dialog open when a poll that waits for it is cancelled", async () => {
+      const answer = Promise.withResolvers<string>();
+      answers["request-access"] = () => answer.promise;
+      const provider = createDarwinEventKitProvider();
+      const controller = new AbortController();
+
+      const poll = provider.getEvents(controller.signal);
+      await vi.waitFor(() => expect(runs()).toEqual(asked));
+      controller.abort(new Error("poll cancelled"));
+
+      expect(await poll).toMatchObject({ kind: "err", error: "poll cancelled" });
+      expect(lines).toEqual([]);
+      // The request has no signal, so nothing ended it.
+      expect(runSwiftHelperMock.mock.calls[1]?.[0]).toBeUndefined();
+      answer.resolve("full-access");
+      expect(await provider.requestPermission()).toBe("granted");
+      expect(runs()).toEqual(asked);
+    });
+
+    it("asks before the first read only, not before later ones", async () => {
+      const provider = createDarwinEventKitProvider();
+      const { signal } = new AbortController();
+
+      await provider.getEvents(signal);
+      await provider.getEvents(signal);
+
+      expect(runs()).toEqual([...asked, "events", "events"]);
+    });
   });
 
-  it('returns "denied" when error contains "1743"', async () => {
-    execFileAsyncMock.mockRejectedValueOnce(new Error("error 1743: permission denied"));
+  describe("a refused read", () => {
+    it("sets the permission to denied without another probe", async () => {
+      await calendarFacade.getCalendarPermissionStatus();
+      runSwiftHelperMock.mockClear();
+      answers.events = () => Promise.reject(denied);
 
-    const result = await calendarFacade.getCalendarPermissionStatus();
-    expect(result).toBe("denied");
+      expect(await calendarFacade.getCalendarEventsResult()).toMatchObject({
+        kind: "err",
+        code: "permission-denied",
+      });
+      expect(calendarFacade.getCalendarUiState().permission).toBe("denied");
+      expect(await calendarFacade.getCalendarPermissionStatus()).toBe("denied");
+      expect(runs()).toEqual(["events"]);
+    });
+
+    it("lists events at the next poll after a grant in System Settings", async () => {
+      const provider = createDarwinEventKitProvider();
+      const { signal } = new AbortController();
+      answers.status = async () => "denied";
+      answers.events = () => Promise.reject(denied);
+      expect(await provider.getEvents(signal)).toMatchObject({ code: "permission-denied" });
+      expect(reviveDeniedMock).not.toHaveBeenCalled();
+      const refusal = "events-failed reason=permission-denied exitCode=2 error=SwiftHelperError";
+      expect(lines).toEqual([`[warn] (calendar) ${refusal} message=[redacted]`]);
+
+      answers.events = async () => LINE;
+
+      expect(await provider.getEvents(signal)).toMatchObject({ kind: "ok" });
+      expect(reviveDeniedMock).toHaveBeenCalledOnce();
+      expect(lines[1]).toContain("events-failure-ended reason=permission-denied exitCode=2");
+    });
   });
 
-  it('returns "not-determined" when error contains "2700"', async () => {
-    execFileAsyncMock.mockRejectedValueOnce(new Error("error 2700: application not running"));
-
-    const result = await calendarFacade.getCalendarPermissionStatus();
-    expect(result).toBe("not-determined");
+  it("starts a denied watcher again on every sign of access", async () => {
+    const provider = createDarwinEventKitProvider();
+    await provider.getPermissionStatus();
+    expect(reviveDeniedMock).toHaveBeenCalledTimes(1);
+    await provider.requestPermission();
+    expect(reviveDeniedMock).toHaveBeenCalledTimes(2);
+    await provider.getEvents(new AbortController().signal);
+    expect(reviveDeniedMock).toHaveBeenCalledTimes(3);
   });
 
-  it('returns "not-determined" when error contains "not determined"', async () => {
-    execFileAsyncMock.mockRejectedValueOnce(new Error("access not determined"));
+  it("lets the user and a resume end the build cooldown, but not a background poll", async () => {
+    const provider = createDarwinEventKitProvider();
+    const { signal } = new AbortController();
+    await provider.getEvents(signal);
+    await provider.getEvents(signal, "background");
+    await provider.getPermissionStatus();
+    expect(clearBuildCooldownMock).not.toHaveBeenCalled();
 
-    const result = await calendarFacade.getCalendarPermissionStatus();
-    expect(result).toBe("not-determined");
-  });
-
-  it('returns "not-determined" for unknown errors (fallback)', async () => {
-    execFileAsyncMock.mockRejectedValueOnce(new Error("something completely unexpected"));
-
-    const result = await calendarFacade.getCalendarPermissionStatus();
-    expect(result).toBe("not-determined");
+    await provider.getEvents(signal, "user");
+    expect(clearBuildCooldownMock).toHaveBeenCalledTimes(1);
+    await provider.requestPermission();
+    expect(clearBuildCooldownMock).toHaveBeenCalledTimes(2);
+    provider.reviveWatch?.();
+    expect(clearBuildCooldownMock).toHaveBeenCalledTimes(3);
+    expect(reviveMock).toHaveBeenCalledOnce();
   });
 });
