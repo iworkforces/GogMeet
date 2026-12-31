@@ -1,7 +1,10 @@
 import "./styles/main.css";
-import type { CalendarPermission, CalendarResultOk } from "../domain/entities/calendar-result.js";
+import type { CalendarResultOk } from "../domain/entities/calendar-result.js";
 import { isCalendarOk } from "../domain/entities/calendar-result.js";
-import type { CalendarPublication } from "../domain/entities/calendar-publication.js";
+import type {
+  CalendarPublication,
+  CalendarRefreshReason,
+} from "../domain/entities/calendar-publication.js";
 import type { AppSettings } from "../domain/entities/settings.js";
 import { DEFAULT_SETTINGS } from "../domain/entities/settings.js";
 import { startOfDay } from "../domain/services/time.js";
@@ -22,7 +25,8 @@ interface RendererState {
   settings: AppSettings;
   provenance: CalendarResultOk | null;
   cachedSettings: AppSettings | null;
-  cachedPermission: CalendarPermission | null;
+  /** Only a grant is remembered; a missing one is asked for again on every load. */
+  accessGranted: boolean;
   lastHeight: number;
   lastEventsSignature: string;
   lastPollTime: number;
@@ -39,7 +43,7 @@ const rs: RendererState = {
   settings: { ...DEFAULT_SETTINGS },
   provenance: null,
   cachedSettings: null,
-  cachedPermission: null,
+  accessGranted: false,
   lastHeight: 0,
   lastEventsSignature: "",
   lastPollTime: Date.now(),
@@ -48,24 +52,19 @@ const rs: RendererState = {
   presentationTimer: null,
 };
 
-/**
- * True when only the completed-history display toggle differs.
- * Fails closed: any other key difference (including future AppSettings fields)
- * returns false so the caller still runs loadEvents.
- */
-function isOnlyCompletedHistoryToggle(prev: AppSettings, next: AppSettings): boolean {
-  if (prev.showCompletedTodayMeetings === next.showCompletedTodayMeetings) return false;
-  const keys = Object.keys(next) as (keyof AppSettings)[];
-  for (const key of keys) {
-    if (key === "showCompletedTodayMeetings") continue;
-    if (prev[key] !== next[key]) return false;
+/** True when new settings can be drawn from what main already published. */
+function canRenderWithoutFetch(): boolean {
+  switch (rs.state.type) {
+    case "has-events":
+    case "no-events":
+      return true;
+    case "error":
+      // Main retries a failed poll itself. Generation 0 is a rejected call, not a publication.
+      return rs.loadGeneration > 0 && rs.accessGranted;
+    case "loading":
+    case "no-permission":
+      return false;
   }
-  // Also fail closed if prev has keys next lacks (defensive against partial objects).
-  for (const key of Object.keys(prev) as (keyof AppSettings)[]) {
-    if (key === "showCompletedTodayMeetings") continue;
-    if (!(key in next) || prev[key] !== next[key]) return false;
-  }
-  return true;
 }
 
 function clearPresentationTimer(): void {
@@ -186,11 +185,12 @@ async function grantAccess() {
   render();
 
   const status = await window.api.calendar.requestPermission();
-  if (requestId !== rs.loadRequestId || generationAtStart !== rs.loadGeneration) return;
-  rs.cachedPermission = status;
+  if (generationAtStart !== rs.loadGeneration) return;
+  // A load that started while the prompt was open still saw no access, so a grant always reloads.
   if (status === "granted") {
+    rs.accessGranted = true;
     await loadEvents();
-  } else {
+  } else if (requestId === rs.loadRequestId) {
     rs.state = { type: "no-permission", retrying: false };
     render();
   }
@@ -226,7 +226,7 @@ function applyResult(result: CalendarResultOk): void {
 /**
  * Single refresh path: await coordinated publication from main (no separate forcePoll).
  */
-async function loadEvents() {
+async function loadEvents(reason: CalendarRefreshReason = "background") {
   const requestId = ++rs.loadRequestId;
   const generationAtStart = rs.loadGeneration;
   render({ type: "loading" });
@@ -235,20 +235,20 @@ async function loadEvents() {
     // Fetch settings and permission in parallel — they are independent
     const [fetchedSettings, fetchedPermission] = await Promise.all([
       rs.cachedSettings ?? window.api.settings.get(),
-      rs.cachedPermission ?? window.api.calendar.getPermissionStatus(),
+      rs.accessGranted ? "granted" : window.api.calendar.getPermissionStatus(),
     ]);
     if (requestId !== rs.loadRequestId || generationAtStart !== rs.loadGeneration) return;
     rs.settings = rs.cachedSettings ?? fetchedSettings;
     rs.cachedSettings = rs.settings;
-    rs.cachedPermission = fetchedPermission;
+    rs.accessGranted = fetchedPermission === "granted";
 
-    if (fetchedPermission === "denied" || fetchedPermission === "not-determined") {
+    if (!rs.accessGranted) {
       rs.state = { type: "no-permission", retrying: false };
       render();
       return;
     }
 
-    const publication = await window.api.calendar.getEvents();
+    const publication = await window.api.calendar.getEvents(reason);
     if (requestId !== rs.loadRequestId) return;
     applyPublication(publication);
   } catch (err) {
@@ -266,7 +266,7 @@ async function init() {
   setupDelegatedEvents({
     onForcePoll: () => {
       // Single path: coordinated GET_EVENTS (main schedules + returns publication).
-      void loadEvents();
+      void loadEvents("user");
     },
     onGrantAccess: () => void grantAccess(),
     onJoinMeeting: (eventId) => {
@@ -304,15 +304,12 @@ async function init() {
 
   // Listen for settings changes from the settings window
   window.api.settings.onChanged((updated: AppSettings) => {
-    const previous = rs.settings;
     rs.cachedSettings = updated;
     rs.settings = updated;
-    // Display-only toggle: local re-render/re-arm — no calendar fetch.
-    if (isOnlyCompletedHistoryToggle(previous, updated)) {
-      render();
-      return;
-    }
-    void loadEvents();
+    // Main polls for the settings that need fresh events and pushes the result, so a fetch from
+    // here would only repeat that one.
+    if (canRenderWithoutFetch()) render();
+    else void loadEvents();
   });
 
   rs.version = await window.api.app.getVersion();

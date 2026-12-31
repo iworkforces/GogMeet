@@ -7,7 +7,12 @@ import type { CalendarPublication } from "../../src/domain/entities/calendar-pub
 import type { MeetingEvent } from "../../src/domain/entities/meeting-event.js";
 import { CALENDAR_LIMITED_COPY } from "../../src/domain/entities/calendar-ui-state.js";
 import { truncateMiddle } from "../../src/domain/services/truncate-middle.js";
-import { createMockEvent, createMockSettings, isoFromNow } from "../helpers/test-utils.js";
+import {
+  asTestIsoUtc,
+  createMockEvent,
+  createMockSettings,
+  isoFromNow,
+} from "../helpers/test-utils.js";
 
 const documentListeners: {
   readonly type: string;
@@ -45,24 +50,8 @@ function displayedTitle(title: string): string {
 /**
  * Tests for renderer/index.ts — the main popover UI
  *
- * Most functions are module-private. We test:
- * 1. Module imports correctly
- * 2. formatRelativeTime logic indirectly
- * 3. formatLastUpdated logic indirectly
- * 4. isTomorrow logic indirectly
- * 5. DOM interaction patterns (event delegation)
+ * Its functions are module-private, so every test boots the real entry with `startRenderer`.
  */
-
-describe("renderer/index.ts", () => {
-  beforeEach(() => {
-    document.body.innerHTML = '<div id="app"></div>';
-  });
-
-  it("module can be imported without errors", async () => {
-    const module = await import("../../src/renderer/index.js");
-    expect(module).toBeDefined();
-  });
-});
 
 const RENDERER_TEST_NOW = new Date(2026, 5, 15, 12, 0, 0).getTime();
 
@@ -96,14 +85,17 @@ async function startRenderer(
     Promise.resolve({ ...settings, ...partial }),
   );
   const joinMeeting = vi.fn(() => Promise.resolve({ ok: true as const, value: undefined }));
+  const setHeight = vi.fn<Api["window"]["setHeight"]>();
+  const requestPermission = vi.fn<() => Promise<CalendarPermission>>().mockResolvedValue("granted");
+  const getPermissionStatus = vi.fn<() => Promise<CalendarPermission>>(
+    () => preflight?.permission ?? Promise.resolve("granted"),
+  );
 
   const api: Api = {
     calendar: {
       getEvents,
-      requestPermission: vi.fn<() => Promise<CalendarPermission>>().mockResolvedValue("granted"),
-      getPermissionStatus: vi.fn(
-        () => preflight?.permission ?? Promise.resolve("granted" as const),
-      ),
+      requestPermission,
+      getPermissionStatus,
       disconnect: vi.fn().mockResolvedValue(undefined),
       getUiState: vi.fn().mockResolvedValue({
         permission: "granted",
@@ -119,7 +111,7 @@ async function startRenderer(
         return () => {};
       }),
     },
-    window: { setHeight: vi.fn() },
+    window: { setHeight },
     app: {
       openExternal: vi.fn(() => Promise.resolve({ ok: true as const, value: undefined })),
       joinMeeting,
@@ -170,6 +162,9 @@ async function startRenderer(
     settingsGet,
     settingsSet,
     joinMeeting,
+    setHeight,
+    requestPermission,
+    getPermissionStatus,
     initialized,
   };
 }
@@ -244,7 +239,7 @@ describe("renderer publication provenance and request ordering", () => {
     expect(renderer.getEvents).not.toHaveBeenCalled();
   });
 
-  it("filters current accepted rows after a tomorrow toggle even when its GET returns the same generation", async () => {
+  it("filters the accepted rows at once after a tomorrow toggle and then takes only a current push", async () => {
     // Given: an accepted complete publication includes today and tomorrow.
     const today = createMockEvent({ title: "Today retained" });
     const tomorrow = createMockEvent({
@@ -252,20 +247,178 @@ describe("renderer publication provenance and request ordering", () => {
       startDate: isoFromNow(24 * 60),
     });
     const renderer = await startRenderer([today, tomorrow]);
-    renderer.getEvents.mockResolvedValueOnce({
-      publicationGeneration: 1,
-      result: calendarLiveOk([today, tomorrow], "complete", RENDERER_TEST_NOW + 60_000),
+    renderer.resultUpdatedCallback({
+      publicationGeneration: 5,
+      result: calendarLiveOk([today, tomorrow], "complete", RENDERER_TEST_NOW),
     });
 
-    // When: the pushed setting hides tomorrow and the coordinated GET finishes.
+    // When / Then: each toggle filters the accepted rows synchronously, without a fetch.
     renderer.settingsChangedCallback(createMockSettings({ showTomorrowMeetings: false }));
-    await vi.advanceTimersByTimeAsync(0);
-
-    // Then: settings filter the accepted snapshot, without adopting equal-generation provenance.
     expect(document.body.textContent).toContain("Today retained");
     expect(document.body.textContent).not.toContain("Tomorrow retained");
-    expect(footerLabel()).toBe("Updated just now");
+    renderer.settingsChangedCallback(createMockSettings({ showTomorrowMeetings: true }));
+    expect(document.body.textContent).toContain("Tomorrow retained");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(renderer.getEvents).toHaveBeenCalledOnce();
+
+    // Then: main's own poll replaces the list only with a current generation.
+    renderer.resultUpdatedCallback({
+      publicationGeneration: 4,
+      result: calendarLiveOk([createMockEvent({ title: "Stale push" })], "complete", 0),
+    });
+    expect(document.body.textContent).toContain("Today retained");
+    expect(document.body.textContent).not.toContain("Stale push");
+    renderer.resultUpdatedCallback({
+      publicationGeneration: 6,
+      result: calendarLiveOk(
+        [createMockEvent({ title: "Current push" })],
+        "complete",
+        RENDERER_TEST_NOW,
+      ),
+    });
+    expect(document.body.textContent).toContain("Current push");
+    expect(document.body.textContent).not.toContain("Today retained");
+  });
+
+  it.each(["denied", "not-determined"] as const)(
+    "asks for access again on a settings change after it was %s",
+    async (permission) => {
+      // Given: the popover shows the missing-access screen.
+      const event = createMockEvent({ title: "After access" });
+      const renderer = await startRenderer([event], createMockSettings(), {
+        permission: Promise.resolve(permission),
+      });
+      await renderer.initialized;
+      expect(document.querySelector("[data-action='grant-access']")).not.toBeNull();
+      expect(renderer.getEvents).not.toHaveBeenCalled();
+
+      // When: access was granted in another window before a setting changes.
+      renderer.getPermissionStatus.mockResolvedValue("granted");
+      renderer.settingsChangedCallback(createMockSettings({ launchAtLogin: true }));
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Then: the listener loaded the list instead of repeating the old answer.
+      expect(document.querySelector(".meeting-title")?.textContent).toBe("After access");
+      expect(renderer.getEvents).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("loads the list when access is granted after a settings change", async () => {
+    // Given: the access prompt is open.
+    const event = createMockEvent({ title: "After the prompt" });
+    const renderer = await startRenderer([event], createMockSettings(), {
+      permission: Promise.resolve("not-determined"),
+    });
+    await renderer.initialized;
+    const prompt = Promise.withResolvers<CalendarPermission>();
+    renderer.requestPermission.mockReturnValueOnce(prompt.promise);
+    document.querySelector<HTMLButtonElement>("[data-action='grant-access']")?.click();
+
+    // When: a setting changes while the prompt is still open, and access is then granted.
+    renderer.settingsChangedCallback(createMockSettings({ launchAtLogin: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    renderer.getPermissionStatus.mockResolvedValue("granted");
+    prompt.resolve("granted");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Then: the popover does not stay on the missing-access screen.
+    expect(document.querySelector(".meeting-title")?.textContent).toBe("After the prompt");
+  });
+
+  it("loads with the new settings when they change before the first publication", async () => {
+    // Given: the first load is still waiting for main.
+    const permission = Promise.withResolvers<CalendarPermission>();
+    const tomorrow = createMockEvent({ title: "Tomorrow", startDate: isoFromNow(24 * 60) });
+    const renderer = await startRenderer(
+      [createMockEvent({ title: "Today" }), tomorrow],
+      createMockSettings(),
+      { permission: permission.promise },
+    );
+
+    // When: a setting changes and main then answers.
+    renderer.settingsChangedCallback(createMockSettings({ showTomorrowMeetings: false }));
+    permission.resolve("granted");
+    await renderer.initialized;
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Then: only the newest load fetched, and it used the pushed settings.
+    expect(renderer.getEvents).toHaveBeenCalledOnce();
+    expect(document.body.textContent).toContain("Today");
+    expect(document.body.textContent).not.toContain("Tomorrow");
+  });
+
+  it("asks for access again when main has only published that access is missing", async () => {
+    // Given: a denied popover that main's own poll has turned into an error.
+    const renderer = await startRenderer([createMockEvent()], createMockSettings(), {
+      permission: Promise.resolve("denied"),
+    });
+    await renderer.initialized;
+    renderer.resultUpdatedCallback({
+      publicationGeneration: 1,
+      result: { kind: "err", error: "Calendar access denied", code: "permission-denied" },
+    });
+    expect(document.querySelector("[data-action='grant-access']")).toBeNull();
+
+    // When / Then: a setting change brings back the screen that can ask for access.
+    renderer.settingsChangedCallback(createMockSettings({ launchAtLogin: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector("[data-action='grant-access']")).not.toBeNull();
+    expect(renderer.getEvents).not.toHaveBeenCalled();
+  });
+
+  it("loads again on a settings change when the first fetch was rejected", async () => {
+    // Given: main answered the first load without a publication.
+    const permission = Promise.withResolvers<CalendarPermission>();
+    const renderer = await startRenderer(
+      [createMockEvent({ title: "Second try" })],
+      createMockSettings(),
+      { permission: permission.promise },
+    );
+    renderer.getEvents.mockResolvedValueOnce({
+      publicationGeneration: 0,
+      result: { kind: "err", error: "Calendar refresh cancelled", code: "unknown" },
+    });
+    permission.resolve("granted");
+    await renderer.initialized;
+    expect(document.body.textContent).toContain("Calendar refresh cancelled");
+
+    // When / Then: the next setting change does not leave that error standing.
+    renderer.settingsChangedCallback(createMockSettings({ launchAtLogin: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".meeting-title")?.textContent).toBe("Second try");
     expect(renderer.getEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an error publication on a settings change and leaves recovery to main", async () => {
+    // Given: main has published a failed poll.
+    const renderer = await startRenderer([createMockEvent()]);
+    renderer.resultUpdatedCallback({
+      publicationGeneration: 2,
+      result: { kind: "err", error: "Calendar is offline", code: "runtime" },
+    });
+
+    // When / Then: an unrelated setting neither hides the error nor fetches.
+    renderer.settingsChangedCallback(createMockSettings({ launchAtLogin: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).toContain("Calendar is offline");
+    expect(renderer.getEvents).toHaveBeenCalledOnce();
+  });
+
+  it("marks only a deliberate refresh as a user request", async () => {
+    // Given: the first load has finished.
+    const renderer = await startRenderer([createMockEvent()]);
+    expect(renderer.getEvents).toHaveBeenLastCalledWith("background");
+
+    // When / Then: the refresh button asks as the user, a later show does not.
+    clickRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(renderer.getEvents).toHaveBeenLastCalledWith("user");
+    vi.setSystemTime(RENDERER_TEST_NOW + 60_000);
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(renderer.getEvents).toHaveBeenCalledTimes(3);
+    expect(renderer.getEvents).toHaveBeenLastCalledWith("background");
   });
 
   it("uses the accepted snapshot when an equal-generation tick crosses local midnight", async () => {
@@ -533,20 +686,20 @@ describe("renderer unchanged calendar updates", () => {
     vi.restoreAllMocks();
   });
 
-  it("restores visible meetings and refreshes the footer after an unchanged direct fetch", async () => {
+  it("keeps the meetings and their age after an unchanged settings push", async () => {
     // Given: the real entrypoint has rendered a successful meeting list.
     const events = [createMockEvent({ title: "Unchanged direct meeting" })];
     const renderer = await startRenderer(events);
     vi.advanceTimersByTime(60_000);
 
-    // When: the existing settings push invokes the direct fetch path with identical events.
+    // When: main echoes settings that change nothing.
     renderer.settingsChangedCallback(createMockSettings());
+    await vi.advanceTimersByTimeAsync(0);
 
-    // Then: loading does not remain visible and completion is rendered.
-    await vi.waitFor(() => {
-      expect(document.body.textContent).toContain(displayedTitle("Unchanged direct meeting"));
-      expect(document.body.textContent).toContain("Updated just now");
-    });
+    // Then: neither a loading screen nor a fresher observation is claimed.
+    expect(document.body.textContent).toContain(displayedTitle("Unchanged direct meeting"));
+    expect(footerLabel()).toBe("Updated 1 min ago");
+    expect(renderer.getEvents).toHaveBeenCalledOnce();
   });
 
   it("renders the refreshed footer after unchanged pushed events", async () => {
@@ -755,494 +908,139 @@ describe("renderer completed-history presentation timer", () => {
     expect(renderer.getEvents).toHaveBeenCalledOnce();
   });
 
-  it("still loadEvents when a non-display setting changes", async () => {
-    const events = [createMockEvent({ title: "Keep Me" })];
-    const renderer = await startRenderer(events);
-    renderer.settingsChangedCallback(createMockSettings({ showTomorrowMeetings: false }));
-    await vi.waitFor(() => expect(renderer.getEvents).toHaveBeenCalledTimes(2));
+  it.each([
+    ["launch at login", { launchAtLogin: true }],
+    ["quiet hours", { quietHoursEnabled: true, quietHoursStart: "23:00" }],
+    ["the tomorrow toggle", { showTomorrowMeetings: false }],
+  ])("re-renders from cached events without a fetch when %s changes", async (_label, change) => {
+    const renderer = await startRenderer([createMockEvent({ title: "Keep Me" })]);
+    // The mark is lost only if the list is really drawn again.
+    document.querySelector(".meeting-title")?.setAttribute("data-stale", "");
+
+    renderer.settingsChangedCallback(createMockSettings(change));
+    expect(document.querySelector(".meeting-title")?.textContent).toBe("Keep Me");
+    expect(document.querySelector("[data-stale]")).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".meeting-title")?.textContent).toBe("Keep Me");
+    expect(renderer.getEvents).toHaveBeenCalledOnce();
+    expect(renderer.settingsGet).toHaveBeenCalledOnce();
   });
 });
 
-describe("formatRelativeTime logic", () => {
-  it("returns 'In progress' when now is between start and end", () => {
-    const now = Date.now();
-    const start = now - 10 * 60 * 1000; // 10 min ago
-    const end = now + 50 * 60 * 1000; // 50 min from now
-
-    const startMs = start;
-    const endMs = end;
-    const diffMs = startMs - Date.now(); // negative
-    expect(diffMs).toBeLessThan(0);
-
-    const inRange = startMs <= Date.now() && Date.now() < endMs;
-    expect(inRange).toBe(true);
-  });
-
-  it("returns 'Ended' when now is past end", () => {
-    const end = Date.now() - 5 * 60 * 1000; // 5 min ago
-    expect(Date.now() >= end).toBe(true);
-  });
-
-  it("returns 'Starting now!' when less than 1 minute away", () => {
-    const start = Date.now() + 20 * 1000; // 20 seconds from now (< 30s rounds to 0)
-    const diffMin = Math.round((start - Date.now()) / 60000);
-    expect(diffMin).toBe(0);
-  });
-
-  it("returns 'In X min' when 1-15 minutes away", () => {
-    const start = Date.now() + 7 * 60 * 1000; // 7 minutes from now
-    const diffMin = Math.round((start - Date.now()) / 60000);
-    expect(diffMin).toBeLessThanOrEqual(15);
-    expect(diffMin).toBeGreaterThanOrEqual(1);
-  });
-
-  it("returns HH:MM format when more than 15 minutes away", () => {
-    const start = new Date();
-    start.setHours(start.getHours() + 2, start.getMinutes() + 30);
-    const hours = start.getHours().toString().padStart(2, "0");
-    const minutes = start.getMinutes().toString().padStart(2, "0");
-    expect(`${hours}:${minutes}`).toMatch(/^\d{2}:\d{2}$/);
-  });
-});
-
-describe("formatLastUpdated logic", () => {
-  it("returns 'Updated just now' for < 1 minute ago", () => {
-    const ts = Date.now() - 30 * 1000; // 30s ago
-    const diffMin = Math.floor((Date.now() - ts) / 60000);
-    expect(diffMin).toBeLessThan(1);
-  });
-
-  it("returns 'Updated 1 min ago' for ~1 minute ago", () => {
-    const ts = Date.now() - 70 * 1000; // 70s ago
-    const diffMin = Math.floor((Date.now() - ts) / 60000);
-    expect(diffMin).toBe(1);
-  });
-
-  it("returns 'Updated N min ago' for > 1 minute ago", () => {
-    const ts = Date.now() - 5 * 60 * 1000; // 5 min ago
-    const diffMin = Math.floor((Date.now() - ts) / 60000);
-    expect(diffMin).toBeGreaterThan(1);
-  });
-});
-
-describe("isTomorrow logic", () => {
-  it("correctly identifies tomorrow's date", () => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    const dayAfter = new Date(tomorrow);
-    dayAfter.setDate(dayAfter.getDate() + 1);
-
-    // A date set to tomorrow morning should be in range [tomorrow, dayAfter)
-    const testDate = new Date(tomorrow);
-    testDate.setHours(10, 0, 0, 0);
-
-    expect(testDate >= tomorrow && testDate < dayAfter).toBe(true);
-  });
-
-  it("rejects today's date", () => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    const testDate = new Date(today);
-    testDate.setHours(10, 0, 0, 0);
-
-    expect(testDate >= tomorrow && testDate < new Date(tomorrow.getTime() + 86400000)).toBe(false);
-  });
-
-  it("rejects day after tomorrow", () => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    const dayAfter = new Date(tomorrow);
-    dayAfter.setDate(dayAfter.getDate() + 1);
-
-    const testDate = new Date(dayAfter);
-    testDate.setHours(10, 0, 0, 0);
-
-    expect(testDate >= tomorrow && testDate < dayAfter).toBe(false);
-  });
-});
-
-describe("renderer event delegation patterns", () => {
+describe("renderer labels, repeat loads and window behaviour", () => {
   beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(RENDERER_TEST_NOW);
     document.body.innerHTML = '<div id="app"></div>';
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it("labels every meeting by how soon it starts", async () => {
+    const startingAt = (day: number, hour: number, minute: number, second = 0): MeetingEvent => {
+      const start = new Date(2026, 5, day, hour, minute, second);
+      return createMockEvent({
+        startDate: asTestIsoUtc(start.toISOString()),
+        endDate: asTestIsoUtc(isoFromNow(30, start.getTime())),
+      });
+    };
+    await startRenderer([
+      startingAt(15, 12, 0, 29),
+      startingAt(15, 12, 0, 30),
+      startingAt(15, 12, 15),
+      startingAt(15, 12, 16),
+      startingAt(16, 9, 5),
+    ]);
+
+    const labels = [...document.querySelectorAll(".meeting-time")].map((el) => el.textContent);
+    expect(labels).toEqual(["Starting now!", "In 1 min", "In 15 min", "12:16", "09:05"]);
   });
 
-  it("closest() finds data-action elements", () => {
-    document.body.innerHTML = '<div id="app"><button data-action="refresh">Refresh</button></div>';
-
-    const container = document.getElementById("app");
-    const btn = container?.querySelector("[data-action]");
-    expect(btn).not.toBeNull();
-    expect(btn?.getAttribute("data-action")).toBe("refresh");
+  it.each([
+    [59, "Updated just now"],
+    [60, "Updated 1 min ago"],
+    [119, "Updated 1 min ago"],
+    [120, "Updated 2 min ago"],
+  ])("describes a list from %i seconds ago as '%s'", async (seconds, label) => {
+    const renderer = await startRenderer([]);
+    renderer.resultUpdatedCallback({
+      publicationGeneration: 2,
+      result: calendarLiveOk([], "complete", RENDERER_TEST_NOW - seconds * 1000),
+    });
+    expect(footerLabel()).toBe(label);
   });
 
-  it("closest() returns null when no data-action ancestor", () => {
-    document.body.innerHTML = '<div id="app"><span>No action</span></div>';
-
-    const container = document.getElementById("app");
-    const span = container?.querySelector("span");
-    const action = (span as HTMLElement)?.closest?.("[data-action]");
-    expect(action).toBeNull();
+  it("shows markup in a meeting title as plain text", async () => {
+    // Short enough not to be truncated, which would break up the tags by itself.
+    await startRenderer([createMockEvent({ title: "<b>Plan</b>" })]);
+    expect(document.querySelector(".meeting-title")?.textContent).toBe("<b>Plan</b>");
   });
 
-  it("data-url is extracted from join-meeting buttons", () => {
-    document.body.innerHTML =
-      '<div id="app"><button data-action="join-meeting" data-url="https://meet.google.com/abc-def-ghi">Join</button></div>';
-
-    const btn = document.querySelector("[data-action='join-meeting']");
-    expect((btn as HTMLElement)?.dataset.url).toBe("https://meet.google.com/abc-def-ghi");
+  it("reloads when the label inside the refresh button is clicked", async () => {
+    const renderer = await startRenderer([]);
+    document.querySelector<HTMLElement>(".footer-refresh-label")?.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(renderer.getEvents).toHaveBeenCalledTimes(2);
   });
 
-  it("setHeight is called with clamped values", () => {
-    const MIN_H = 220;
-    const MAX_H = 480;
-
-    expect(Math.min(MAX_H, Math.max(MIN_H, 100))).toBe(MIN_H);
-    expect(Math.min(MAX_H, Math.max(MIN_H, 999))).toBe(MAX_H);
-    expect(Math.min(MAX_H, Math.max(MIN_H, 350))).toBe(350);
-  });
-});
-
-describe("renderer escapeHtml usage", () => {
-  it("escapeHtml is imported and used for user content", async () => {
-    // Verify the shared escapeHtml utility exists and works
-    const { escapeHtml } = await import("../../src/shared/utils/escape-html.js");
-    expect(typeof escapeHtml).toBe("function");
-    expect(escapeHtml("<script>alert('xss')</script>")).not.toContain("<script>");
-  });
-});
-
-describe("IPC caching — settings", () => {
-  it("uses cached settings on subsequent calls via nullish coalescing", () => {
-    // Simulates: settings = cachedSettings ?? await window.api.settings.get()
-    const settingsGet = vi.fn(() => ({
-      schemaVersion: 1,
-      openBeforeMinutes: 1,
-      launchAtLogin: false,
-      showTomorrowMeetings: true,
-      windowAlert: false,
-    }));
-
-    let cachedSettings: { schemaVersion: number } | null = null;
-
-    // First call — cache is null, must fetch
-    const first = cachedSettings ?? settingsGet();
-    cachedSettings = first;
-    expect(settingsGet).toHaveBeenCalledOnce();
-
-    // Second call — cache is populated, skip fetch
-    const second = cachedSettings ?? settingsGet();
-    expect(settingsGet).toHaveBeenCalledOnce(); // still 1, not 2
-    expect(second).toBe(first);
+  it.each(["Enter", " "])("joins the focused meeting with the key '%s'", async (key) => {
+    const event = createMockEvent();
+    const renderer = await startRenderer([event]);
+    document.querySelector<HTMLButtonElement>("[data-action='join-meeting']")?.focus();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key }));
+    expect(renderer.joinMeeting).toHaveBeenCalledExactlyOnceWith(event.id);
   });
 
-  it("onChanged callback updates cache before loadEvents", () => {
-    // Simulates: window.api.settings.onChanged((updated) => { cachedSettings = updated; })
-    let cachedSettings: { openBeforeMinutes: number } | null = null;
-    const settingsGet = vi.fn(() => ({ openBeforeMinutes: 1 }));
-
-    // Initial fetch populates cache
-    cachedSettings = cachedSettings ?? settingsGet();
-    expect(settingsGet).toHaveBeenCalledOnce();
-
-    // Simulate settings:changed push with new value
-    const pushed = { openBeforeMinutes: 3 };
-    cachedSettings = pushed; // onChanged handler sets cache
-
-    // Next loadEvents uses cache — no IPC call
-    const result = cachedSettings ?? settingsGet();
-    expect(settingsGet).toHaveBeenCalledOnce(); // still 1
-    expect(result.openBeforeMinutes).toBe(3);
-  });
-});
-
-describe("IPC caching — permission", () => {
-  it("uses cached permission on subsequent calls", () => {
-    const getPermissionStatus = vi.fn(() => "granted" as const);
-
-    let cachedPermission: "granted" | "denied" | "not-determined" | null = null;
-
-    // First call — cache is null, must fetch
-    const first = cachedPermission ?? getPermissionStatus();
-    cachedPermission = first;
-    expect(getPermissionStatus).toHaveBeenCalledOnce();
-
-    // Second call — cache populated, skip fetch
-    const second = cachedPermission ?? getPermissionStatus();
-    expect(getPermissionStatus).toHaveBeenCalledOnce(); // still 1
-    expect(second).toBe("granted");
+  it("gives up the window focus on Escape", async () => {
+    const blur = vi.spyOn(window, "blur").mockImplementation(() => undefined);
+    await startRenderer([]);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(blur).toHaveBeenCalledOnce();
   });
 
-  it("grantAccess updates permission cache after requestPermission", () => {
-    let cachedPermission: "granted" | "denied" | "not-determined" | null = null;
-    const getPermissionStatus = vi.fn(() => "granted" as const);
-
-    // Simulate grantAccess: requestPermission returns "granted"
-    const status = "granted" as const;
-    cachedPermission = status;
-
-    // Next loadEvents uses cache — no IPC call
-    const result = cachedPermission ?? getPermissionStatus();
-    expect(getPermissionStatus).not.toHaveBeenCalled();
-    expect(result).toBe("granted");
+  it("asks main for the settings and the calendar access once, not on every load", async () => {
+    const renderer = await startRenderer([]);
+    clickRefresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(renderer.getEvents).toHaveBeenCalledTimes(2);
+    expect(renderer.settingsGet).toHaveBeenCalledOnce();
+    expect(renderer.getPermissionStatus).toHaveBeenCalledOnce();
   });
-});
 
-describe("IPC guard — setHeight dedup", () => {
-  it("setHeight only fires when height changes", () => {
-    const setHeight = vi.fn();
-    let lastHeight = 0;
+  it("loads the list after a grant without asking for the status again", async () => {
+    const renderer = await startRenderer(
+      [createMockEvent({ title: "After the grant" })],
+      createMockSettings(),
+      { permission: Promise.resolve("not-determined") },
+    );
+    await renderer.initialized;
+    document.querySelector<HTMLButtonElement>("[data-action='grant-access']")?.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector(".meeting-title")?.textContent).toBe("After the grant");
+    expect(renderer.getPermissionStatus).toHaveBeenCalledOnce();
+  });
 
-    function guardedSetHeight(targetH: number) {
-      if (targetH !== lastHeight) {
-        setHeight(targetH);
-        lastHeight = targetH;
-      }
+  it("reloads on show at most once every five seconds", async () => {
+    const renderer = await startRenderer([]);
+    const loadsAfterShowAt = async (ms: number): Promise<number> => {
+      vi.setSystemTime(RENDERER_TEST_NOW + ms);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+      return renderer.getEvents.mock.calls.length;
+    };
+    expect(await loadsAfterShowAt(4_999)).toBe(1);
+    expect(await loadsAfterShowAt(5_000)).toBe(2);
+    expect(await loadsAfterShowAt(9_999)).toBe(2);
+    expect(await loadsAfterShowAt(10_000)).toBe(3);
+  });
+
+  it("fits the window to the list within its limits, only when the height changes", async () => {
+    const listHeight = vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(100);
+    const renderer = await startRenderer([]);
+    for (const height of [100, 318, 318, 900, 100]) {
+      listHeight.mockReturnValue(height);
+      renderer.settingsChangedCallback(createMockSettings());
     }
-
-    // First render — should fire
-    guardedSetHeight(220);
-    expect(setHeight).toHaveBeenCalledOnce();
-    expect(setHeight).toHaveBeenCalledWith(220);
-
-    // Second render with same height — should NOT fire
-    guardedSetHeight(220);
-    expect(setHeight).toHaveBeenCalledOnce(); // still 1
-
-    // Third render with different height — should fire
-    guardedSetHeight(350);
-    expect(setHeight).toHaveBeenCalledTimes(2);
-    expect(setHeight).toHaveBeenLastCalledWith(350);
-  });
-
-  it("setHeight fires again after height returns to previous value", () => {
-    const setHeight = vi.fn();
-    let lastHeight = 0;
-
-    function guardedSetHeight(targetH: number) {
-      if (targetH !== lastHeight) {
-        setHeight(targetH);
-        lastHeight = targetH;
-      }
-    }
-
-    guardedSetHeight(220);
-    guardedSetHeight(350);
-    guardedSetHeight(220); // different from lastHeight (350)
-    expect(setHeight).toHaveBeenCalledTimes(3);
-  });
-});
-
-describe("Skip re-render when events unchanged", () => {
-  it("skips render when events key is identical to previous", () => {
-    const render = vi.fn();
-    let lastEventsKey = "";
-    let state: { type: string } = { type: "loading" };
-
-    interface SimpleEvent {
-      id: string;
-      startDate: string;
-      endDate: string;
-      meetUrl: string;
-    }
-
-    function processEvents(events: SimpleEvent[]) {
-      const prevStateType = state.type;
-      state = { type: "loading" };
-      const key = events.map((e) => e.id + e.startDate + e.endDate + e.meetUrl).join("|");
-      if (key === lastEventsKey && prevStateType === "has-events") {
-        return; // skip render
-      }
-      lastEventsKey = key;
-      state = { type: "has-events" };
-      render();
-    }
-
-    const events = [
-      {
-        id: "e1",
-        startDate: "2026-04-01T10:00:00Z",
-        endDate: "2026-04-01T11:00:00Z",
-        meetUrl: "https://meet.google.com/abc-def-ghi",
-      },
-    ];
-
-    // First call — should render
-    processEvents(events);
-    expect(render).toHaveBeenCalledOnce();
-
-    // Second call with same events — should NOT render
-    processEvents(events);
-    expect(render).toHaveBeenCalledOnce(); // still 1
-  });
-
-  it("renders again when event data changes", () => {
-    const render = vi.fn();
-    let lastEventsKey = "";
-    let state: { type: string } = { type: "loading" };
-
-    interface SimpleEvent {
-      id: string;
-      startDate: string;
-      endDate: string;
-      meetUrl: string;
-    }
-
-    function processEvents(events: SimpleEvent[]) {
-      const prevStateType = state.type;
-      state = { type: "loading" };
-      const key = events.map((e) => e.id + e.startDate + e.endDate + e.meetUrl).join("|");
-      if (key === lastEventsKey && prevStateType === "has-events") {
-        return;
-      }
-      lastEventsKey = key;
-      state = { type: "has-events" };
-      render();
-    }
-
-    const events1 = [
-      {
-        id: "e1",
-        startDate: "2026-04-01T10:00:00Z",
-        endDate: "2026-04-01T11:00:00Z",
-        meetUrl: "https://meet.google.com/abc-def-ghi",
-      },
-    ];
-
-    const events2 = [
-      {
-        id: "e1",
-        startDate: "2026-04-01T10:00:00Z",
-        endDate: "2026-04-01T11:30:00Z", // endDate changed
-        meetUrl: "https://meet.google.com/abc-def-ghi",
-      },
-    ];
-
-    processEvents(events1);
-    expect(render).toHaveBeenCalledOnce();
-
-    processEvents(events2);
-    expect(render).toHaveBeenCalledTimes(2); // re-rendered due to change
-  });
-
-  it("renders on first call even when state is not has-events", () => {
-    const render = vi.fn();
-    let lastEventsKey = "";
-    let state: { type: string } = { type: "loading" };
-
-    interface SimpleEvent {
-      id: string;
-      startDate: string;
-      endDate: string;
-      meetUrl: string;
-    }
-
-    function processEvents(events: SimpleEvent[]) {
-      const prevStateType = state.type;
-      state = { type: "loading" };
-      const key = events.map((e) => e.id + e.startDate + e.endDate + e.meetUrl).join("|");
-      if (key === lastEventsKey && prevStateType === "has-events") {
-        return;
-      }
-      lastEventsKey = key;
-      state = { type: "has-events" };
-      render();
-    }
-
-    const events = [
-      {
-        id: "e1",
-        startDate: "2026-04-01T10:00:00Z",
-        endDate: "2026-04-01T11:00:00Z",
-        meetUrl: "https://meet.google.com/abc-def-ghi",
-      },
-    ];
-
-    // Even if key somehow matches, state.type !== "has-events" so it renders
-    processEvents(events);
-    expect(render).toHaveBeenCalledOnce();
-    expect(state.type).toBe("has-events");
-  });
-});
-
-describe("Debounce visibility-change poll", () => {
-  it("skips loadEvents when visibility changes within 5s", () => {
-    const loadEvents = vi.fn();
-    let lastPollTime = 0;
-
-    function onVisible() {
-      const now = Date.now();
-      if (now - lastPollTime < 5000) return;
-      lastPollTime = now;
-      loadEvents();
-    }
-
-    // First visibility — should poll
-    onVisible();
-    expect(loadEvents).toHaveBeenCalledOnce();
-
-    // Immediate second visibility — within 5s, should skip
-    onVisible();
-    expect(loadEvents).toHaveBeenCalledOnce(); // still 1
-  });
-
-  it("allows loadEvents after 5s debounce window", () => {
-    vi.useFakeTimers();
-    const loadEvents = vi.fn();
-    let lastPollTime = 0;
-
-    function onVisible() {
-      const now = Date.now();
-      if (now - lastPollTime < 5000) return;
-      lastPollTime = now;
-      loadEvents();
-    }
-
-    onVisible();
-    expect(loadEvents).toHaveBeenCalledOnce();
-
-    // Advance past debounce window
-    vi.advanceTimersByTime(5000);
-
-    onVisible();
-    expect(loadEvents).toHaveBeenCalledTimes(2);
-
-    vi.useRealTimers();
-  });
-
-  it("blocks multiple rapid show/hide cycles", () => {
-    const loadEvents = vi.fn();
-    let lastPollTime = 0;
-
-    function onVisible() {
-      const now = Date.now();
-      if (now - lastPollTime < 5000) return;
-      lastPollTime = now;
-      loadEvents();
-    }
-
-    // Simulate 5 rapid visibility changes
-    onVisible(); // 1st — goes through
-    onVisible(); // 2nd — blocked
-    onVisible(); // 3rd — blocked
-    onVisible(); // 4th — blocked
-    onVisible(); // 5th — blocked
-
-    expect(loadEvents).toHaveBeenCalledOnce();
+    // The list plus the 32 px footer, from 220 to 480 px.
+    expect(renderer.setHeight.mock.calls).toEqual([[220], [350], [480], [220]]);
   });
 });
