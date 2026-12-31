@@ -3,16 +3,17 @@
  * Dev orchestration: builds main+preload with rslib watch, starts rsbuild dev server,
  * then launches Electron — all coordinated with graceful shutdown.
  *
- * Fixed: Waits for dev server to be actually ready (HTTP health check) instead of
- * using a fixed timeout, preventing race condition crashes.
+ * Electron starts only once the dev server answers with GogMeet's own page. A taken port, or a
+ * watcher or server that stops before that, ends the run with an error.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
-import { createConnection } from "node:net";
+import { DEV_SERVER_PORT } from "../rsbuild.config.js";
+import { isPortTaken, servesGogMeet } from "./dev-server.js";
 
 const procs: ChildProcess[] = [];
+let electronStarted = false;
 
-const DEV_SERVER_PORT = 5173;
 const MAX_WAIT_MS = 30000; // Maximum time to wait for dev server
 const POLL_INTERVAL_MS = 500;
 
@@ -29,12 +30,26 @@ function run(
   return proc;
 }
 
+/** Start something Electron needs. If it stops before Electron is up, there is nothing to wait for. */
+function runForElectron(name: string, args: string[]) {
+  run("bun", ["x", ...args]).on("exit", (code, signal) => {
+    if (electronStarted) return;
+    fail(`${name} stopped (${signal ?? `exit code ${code}`}) before Electron started`);
+  });
+}
+
 function killAll() {
   for (const p of procs) {
     try {
       p.kill();
     } catch {}
   }
+}
+
+function fail(message: string): never {
+  console.error(`[dev] ERROR: ${message}`);
+  killAll();
+  process.exit(1);
 }
 
 process.on("SIGINT", () => {
@@ -51,25 +66,7 @@ async function sleep(ms: number) {
 }
 
 /**
- * Check if the dev server is responding on the given port.
- * Uses a raw TCP connection instead of HTTP to avoid dependency issues.
- */
-async function isDevServerReady(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = createConnection({ port, host: "localhost" }, () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.on("error", () => resolve(false));
-    socket.setTimeout(1000, () => {
-      socket.destroy();
-      resolve(false);
-    });
-  });
-}
-
-/**
- * Wait for the dev server to be ready, with timeout.
+ * Wait for the dev server to serve our page, with timeout.
  */
 async function waitForDevServer(
   port: number,
@@ -78,7 +75,7 @@ async function waitForDevServer(
   const startTime = Date.now();
 
   while (Date.now() - startTime < maxWaitMs) {
-    if (await isDevServerReady(port)) {
+    if (await servesGogMeet(port)) {
       return true;
     }
     await sleep(POLL_INTERVAL_MS);
@@ -106,6 +103,13 @@ async function waitForBuildOutputs(maxWaitMs: number): Promise<boolean> {
 }
 
 async function main() {
+  // Before anything is cleaned or started: the port may belong to a running GogMeet dev session.
+  if (await isPortTaken(DEV_SERVER_PORT)) {
+    fail(
+      `Port ${DEV_SERVER_PORT} is already in use. Stop the server on it and run this again.`,
+    );
+  }
+
   // Clean stale build outputs from previous runs to prevent race condition:
   // waitForBuildOutputs only checks file existence, so old artifacts from a prior
   // session would cause it to return immediately — launching Electron before the
@@ -118,11 +122,10 @@ async function main() {
   }
 
   console.log("[dev] Starting rslib watch for main process...");
-  run("bun", ["x", "rslib", "build", "--watch", "-c", "rslib.config.ts"]);
+  runForElectron("rslib watch for main", ["rslib", "build", "--watch", "-c", "rslib.config.ts"]);
 
   console.log("[dev] Starting rslib watch for preload...");
-  run("bun", [
-    "x",
+  runForElectron("rslib watch for preload", [
     "rslib",
     "build",
     "--watch",
@@ -131,15 +134,13 @@ async function main() {
   ]);
 
   console.log("[dev] Starting rsbuild dev server for renderer...");
-  run("bun", ["x", "rsbuild", "dev", "--port", String(DEV_SERVER_PORT)]);
+  runForElectron(`rsbuild dev server on port ${DEV_SERVER_PORT}`, ["rsbuild", "dev"]);
 
   // Wait for build outputs to exist
   console.log("[dev] Waiting for build outputs...");
   const buildReady = await waitForBuildOutputs(MAX_WAIT_MS);
   if (!buildReady) {
-    console.error("[dev] ERROR: Build outputs not found after 30s");
-    killAll();
-    process.exit(1);
+    fail("Build outputs not found after 30s");
   }
   console.log("[dev] Build outputs ready.");
 
@@ -147,9 +148,7 @@ async function main() {
   console.log(`[dev] Waiting for dev server on port ${DEV_SERVER_PORT}...`);
   const serverReady = await waitForDevServer(DEV_SERVER_PORT, MAX_WAIT_MS);
   if (!serverReady) {
-    console.error(`[dev] ERROR: Dev server not responding after 30s`);
-    killAll();
-    process.exit(1);
+    fail(`Port ${DEV_SERVER_PORT} does not serve GogMeet's page after 30s`);
   }
   console.log("[dev] Dev server is ready.");
 
@@ -157,6 +156,7 @@ async function main() {
   await sleep(500);
 
   console.log("[dev] Launching Electron...");
+  electronStarted = true;
   const electron = run("bun", ["x", "electron", ".", "--disable-gpu-sandbox"], {
     ELECTRON_ENABLE_LOGGING: "1",
     VITE_DEV_SERVER_URL: `http://localhost:${DEV_SERVER_PORT}`,
