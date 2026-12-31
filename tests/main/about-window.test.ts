@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { captureLog } from "../helpers/main-log.js";
 
 type WebContentsMock = {
   send: ReturnType<typeof vi.fn>;
@@ -75,15 +76,28 @@ vi.mock("../../src/main/utils/packageInfo.js", () => ({
   }),
 }));
 
+const removeDefaultMenu = vi.hoisted(() => vi.fn());
 vi.mock("../../src/main/utils/window-chrome.js", () => ({
   platformWindowChrome: vi.fn().mockReturnValue({
     titleBarStyle: "hiddenInset",
   }),
   bindWindowsThemeBackground: vi.fn().mockReturnValue(() => undefined),
+  removeDefaultMenu,
+}));
+
+const dockVisibility = vi.hoisted(() => ({ held: 0 }));
+vi.mock("../../src/main/windows/dock-visibility.js", () => ({
+  acquireDockVisibility: () => {
+    dockVisibility.held += 1;
+  },
+  releaseDockVisibility: () => {
+    dockVisibility.held -= 1;
+  },
 }));
 
 describe("about-window", () => {
   beforeEach(() => {
+    dockVisibility.held = 0;
     vi.clearAllMocks();
     vi.resetModules();
     windowInstances.length = 0;
@@ -120,6 +134,7 @@ describe("about-window", () => {
     const { BrowserWindow } = await getElectron();
     showAbout({} as never);
     expect(BrowserWindow).toHaveBeenCalledTimes(1);
+    expect(removeDefaultMenu).toHaveBeenCalledExactlyOnceWith(windowInstances[0]);
   });
 
   it("uses a traffic-light-safe About size with alwaysOnTop", async () => {
@@ -382,6 +397,25 @@ describe("about-window", () => {
     expect(win.hide).not.toHaveBeenCalled();
   });
 
+  it("closes for real only while an update is being installed", async () => {
+    const { showAbout } = await getModule();
+    const { setUpdateInstalling } = await import("../../src/main/windows/update-install.js");
+    showAbout({} as never);
+    const win = windowInstances[0]!;
+    const close = getWindowHandlers(win).get("close")!;
+
+    setUpdateInstalling(true);
+    const event = { preventDefault: vi.fn() };
+    close(event);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).not.toHaveBeenCalled();
+
+    setUpdateInstalling(false);
+    close(event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(win.hide).toHaveBeenCalledOnce();
+  });
+
   it("embeds script-src none in About CSP", async () => {
     const { showAbout } = await getModule();
     showAbout({} as never);
@@ -489,5 +523,32 @@ describe("about-window", () => {
     const url = String(win?.loadURL.mock.calls[0]?.[0] ?? "");
     const html = decodeURIComponent(url.replace(/^data:text\/html;charset=utf-8,/, ""));
     expect(html).toContain('aria-disabled="true"');
+  });
+
+  it("replaces a window whose page died while hidden", async () => {
+    const lines = captureLog();
+    const { showAbout } = await getModule();
+    const { BrowserWindow } = await getElectron();
+    showAbout({} as never);
+    const dead = windowInstances[0]!;
+    getWindowHandlers(dead).get("close")?.({ preventDefault: vi.fn() });
+    expect(dockVisibility.held).toBe(0);
+
+    const gone = getWebContentsHandlers(dead).get("render-process-gone");
+    if (!gone) throw new Error("No render-process-gone handler");
+    gone({}, { reason: "crashed", exitCode: 5 });
+    expect(lines).toEqual(["[error] (window) page-lost part=about reason=crashed"]);
+    expect(dead.destroy).toHaveBeenCalledOnce();
+    expect(BrowserWindow).toHaveBeenCalledTimes(1);
+    expect(dockVisibility.held).toBe(0);
+
+    showAbout({} as never);
+    expect(BrowserWindow).toHaveBeenCalledTimes(2);
+    expect(dockVisibility.held).toBe(1);
+
+    // A late event from the dead window leaves its replacement alone.
+    gone({}, { reason: "crashed", exitCode: 5 });
+    expect(windowInstances[1]!.destroy).not.toHaveBeenCalled();
+    expect(dockVisibility.held).toBe(1);
   });
 });

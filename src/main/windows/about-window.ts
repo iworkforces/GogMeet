@@ -3,11 +3,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPackageInfo } from "../utils/packageInfo.js";
 import { existsSync, readFileSync } from "node:fs";
-import { SECURE_WEB_PREFERENCES } from "../utils/browser-window.js";
-import { bindWindowsThemeBackground, platformWindowChrome } from "../utils/window-chrome.js";
+import { SECURE_WEB_PREFERENCES, onPageLost } from "../utils/browser-window.js";
+import {
+  bindWindowsThemeBackground,
+  platformWindowChrome,
+  removeDefaultMenu,
+} from "../utils/window-chrome.js";
 import { escapeHtml } from "../../shared/utils/escape-html.js";
 import { APP_ICON_AURORA_CSS, appIconWithAuroraHtml } from "../../shared/utils/app-icon-aurora.js";
 import { acquireDockVisibility, releaseDockVisibility } from "./dock-visibility.js";
+import { isUpdateInstalling } from "./update-install.js";
+import { windowLog } from "../utils/log.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -313,13 +319,14 @@ export function showAbout(_mainWindow: BrowserWindow): void {
     webPreferences: { ...SECURE_WEB_PREFERENCES },
   });
 
+  removeDefaultMenu(win);
   unbindAboutTheme?.();
   unbindAboutTheme = bindWindowsThemeBackground(win, "about");
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (repoSafe.length > 0 && url === repoSafe && isSafeAboutRepositoryUrl(url)) {
       shell.openExternal(url).catch((err) => {
-        console.error("[About] Failed to open repository URL:", err);
+        windowLog.error("repository-link-failed", { error: err });
       });
     }
     return { action: "deny" };
@@ -344,13 +351,18 @@ export function showAbout(_mainWindow: BrowserWindow): void {
   // Hide-cache on OS close (traffic lights); real destroy only on quit/tests.
   // destroy() does not emit "close" — __forceDestroy is for close()-based teardown.
   win.on("close", (event) => {
-    if (win.__forceDestroy) return;
+    if (win.__forceDestroy || isUpdateInstalling()) return;
     event.preventDefault();
     hideAboutWindow(win);
   });
 
+  // The next open builds a new window instead of showing a blank one.
+  onPageLost(win, "about", () => {
+    if (aboutWindow === win) destroyAboutWindow();
+  });
+
   win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch((err: unknown) => {
-    console.error("[About] Failed to load about window:", err);
+    windowLog.error("page-load-failed", { part: "about", error: err });
   });
 
   win.once("ready-to-show", () => {
