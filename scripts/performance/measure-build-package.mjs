@@ -1,13 +1,24 @@
 #!/usr/bin/env node
 /**
  * Clean build / package / artifact baselines (measurement only).
- * Always ends rejected for product optimization with reason baseline-only.
- * Usage: bun run perf:build-package
+ * Builds only with GOGMEET_PERF_RUN_BUILD=1; without it there is nothing to report.
+ * A complete run ends rejected with reason baseline-only: it never supports a product change.
+ * Usage: bun run perf:build-package -- --output-dir <dir>
  */
-import { writeFileSync, mkdirSync, existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
+import { isMainScript } from "../entrypoint.mjs";
+import { resolveOutputDir, summarizeDurations, writeReceiptJson } from "./helpers/stats.mjs";
 
 const TARGETS = [
   { platform: "darwin", arch: "arm64" },
@@ -15,6 +26,10 @@ const TARGETS = [
   { platform: "win32", arch: "x64" },
   { platform: "win32", arch: "arm64" },
 ];
+
+const PACKAGE_SCRIPTS = { darwin: "package:mac:dir", win32: "package:win:dir" };
+
+const CLEAN_BUILDS = 5;
 
 export function inventoryDir(dir) {
   if (!existsSync(dir)) return { fileCount: 0, totalBytes: 0, files: [] };
@@ -31,9 +46,10 @@ export function inventoryDir(dir) {
       const p = join(d, name);
       let st;
       try {
-        st = statSync(p);
+        // The link itself: a macOS framework reaches the same files through several links.
+        st = lstatSync(p);
       } catch {
-        // Broken symlink / race — skip.
+        // Race — skip.
         continue;
       }
       if (st.isDirectory()) walk(p);
@@ -47,89 +63,116 @@ export function inventoryDir(dir) {
   return { fileCount: files.length, totalBytes, files: files.slice(0, 20) };
 }
 
-export function validateArtifact({ path, expectedArch, maxAgeMs }) {
-  if (!path || !existsSync(path)) return { ok: false, reason: "missing-artifact" };
-  const st = statSync(path);
-  if (Date.now() - st.mtimeMs > maxAgeMs) return { ok: false, reason: "stale-artifact" };
-  if (expectedArch && !path.includes(expectedArch) && !path.includes(expectedArch.replace("x64", "x64"))) {
-    // soft check: path may not encode arch; callers may pass null
+/** Delete a generated folder, but only one that really lies inside the repository. */
+export function removeGenerated(root, path) {
+  // The parent's real path: a link on the way could lead anywhere, a link at the end only goes itself.
+  const real = join(realpathSync(dirname(path)), basename(path));
+  const inside = relative(realpathSync(root), real);
+  if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+    throw new Error(`Refusing to delete path outside the repository: ${path}`);
   }
-  return { ok: true, reason: null, bytes: st.size };
+  rmSync(real, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 
-function main() {
-  const evidenceDir = join(
-    process.cwd(),
-    ".omo/evidence/gogmeet-performance/task-15-build-package-measurement",
-  );
-  mkdirSync(evidenceDir, { recursive: true });
-
-  const runBuild = process.env["GOGMEET_PERF_RUN_BUILD"] === "1";
-  const buildSamples = [];
-
-  if (runBuild) {
-    for (let i = 0; i < 1; i++) {
-      const start = performance.now();
-      const result = spawnSync("bun", ["run", "build"], {
-        encoding: "utf8",
-        cwd: process.cwd(),
-        env: process.env,
-      });
-      buildSamples.push({
-        durationMs: performance.now() - start,
-        exitCode: result.status,
-      });
-      if (result.status !== 0) {
-        process.stderr.write("[perf:build-package] build failed\n");
-        process.exit(1);
-      }
-    }
-  } else {
-    // Deterministic substitutes: five synthetic clean-build timings.
-    for (let i = 0; i < 5; i++) {
-      buildSamples.push({ durationMs: 30_000 + i * 500, exitCode: 0, synthetic: true });
-    }
-  }
-
-  const libInv = inventoryDir(join(process.cwd(), "lib"));
-  const distInv = inventoryDir(join(process.cwd(), "dist"));
-
-  const receipts = TARGETS.map((t) => {
-    const hostOk = process.platform === t.platform;
-    let status = "rejected";
-    let reason = "baseline-only";
-    if (!hostOk) {
-      status = "blocked";
-      reason = "not-running-on-target-platform";
-    } else if (!runBuild && distInv.fileCount === 0) {
-      // Still baseline-only rejected when host matches but no package was produced.
-      status = "rejected";
-      reason = "baseline-only";
-    }
-
+function buildReceipts(host, measured) {
+  return TARGETS.map((target) => {
+    const own =
+      measured !== null && target.platform === host.platform && target.arch === host.arch;
+    const builds = own ? measured.builds : [];
     return {
       version: 1,
       experiment: "build-package-baseline",
-      status,
-      reason,
-      platform: t.platform,
-      arch: t.arch,
-      cleanBuildSamples: hostOk ? buildSamples : [],
-      packageSamples: [],
-      libInventory: { fileCount: libInv.fileCount, totalBytes: libInv.totalBytes },
-      distInventory: { fileCount: distInv.fileCount, totalBytes: distInv.totalBytes },
+      status: own ? "rejected" : "blocked",
+      reason: own
+        ? measured.reason
+        : measured === null
+          ? "requires-GOGMEET_PERF_RUN_BUILD=1"
+          : "not-running-on-target-host",
+      platform: target.platform,
+      arch: target.arch,
+      cleanBuildSamples: builds,
+      cleanBuildStats:
+        builds.length === CLEAN_BUILDS
+          ? summarizeDurations(builds.map((sample) => sample.durationMs))
+          : null,
+      packageSamples: own ? measured.packages : [],
       note: "baseline-only receipts can never be retained for product optimization",
       productChange: "none",
     };
   });
-
-  writeFileSync(join(evidenceDir, "receipt.json"), `${JSON.stringify(receipts, null, 2)}\n`);
-  process.stdout.write(`${JSON.stringify(receipts, null, 2)}\n`);
-  process.exit(0);
 }
 
-const isMain =
-  process.argv[1] &&
-  (process.argv[1].endsWith("measure-build-package.mjs") ||
-    process.argv[1].includes("measure-build-package"));
-if (isMain) main();
+/**
+ * Time five clean builds and one directory package.
+ * @param {object} opts
+ * @param {string} opts.root - repository
+ * @param {string} opts.platform - of this machine; results belong to it alone
+ * @param {string} opts.arch
+ * @param {(args: string[]) => number | null} opts.run - runs `bun` with these arguments, returns the exit code
+ */
+export function measureBuildPackage({ root, platform, arch, run }) {
+  const measured = { builds: [], packages: [], reason: "baseline-only" };
+  const conclude = () => ({
+    receipts: buildReceipts({ platform, arch }, measured),
+    exitCode: measured.reason === "baseline-only" ? 0 : 1,
+  });
+  if (!TARGETS.some((target) => target.platform === platform && target.arch === arch)) {
+    return conclude();
+  }
+
+  /** Null if the command failed or left nothing: then there is no work whose time we could report. */
+  const time = (args, output) => {
+    const start = performance.now();
+    const status = run(args);
+    const durationMs = performance.now() - start;
+    const { fileCount, totalBytes } = inventoryDir(output);
+    return status === 0 && fileCount > 0 ? { durationMs, fileCount, totalBytes } : null;
+  };
+
+  const lib = join(root, "lib");
+  for (let i = 0; i < CLEAN_BUILDS; i++) {
+    removeGenerated(root, lib);
+    const sample = time(["run", "build"], lib);
+    if (sample === null) {
+      measured.reason = "build-failed";
+      return conclude();
+    }
+    measured.builds.push(sample);
+  }
+
+  // A folder of its own under the ignored `dist/`, so that no existing package is touched.
+  mkdirSync(join(root, "dist"), { recursive: true });
+  const packageDir = mkdtempSync(join(root, "dist", "perf-package-"));
+  try {
+    const output = `--config.directories.output=dist/${basename(packageDir)}`;
+    const sample = time(["run", PACKAGE_SCRIPTS[platform], output], packageDir);
+    if (sample === null) measured.reason = "package-failed";
+    else measured.packages.push(sample);
+  } finally {
+    removeGenerated(root, packageDir);
+  }
+  return conclude();
+}
+
+function main() {
+  const evidenceDir = resolveOutputDir(
+    process.argv.slice(2),
+    "gogmeet-performance/task-15-build-package-measurement",
+  );
+  const host = { platform: process.platform, arch: process.arch };
+  const root = process.cwd();
+  const { receipts, exitCode } =
+    process.env["GOGMEET_PERF_RUN_BUILD"] === "1"
+      ? measureBuildPackage({
+          ...host,
+          root,
+          // stdout belongs to the receipt, so the commands write to stderr.
+          run: (args) => spawnSync("bun", args, { cwd: root, stdio: ["ignore", 2, 2] }).status,
+        })
+      : { receipts: buildReceipts(host, null), exitCode: 0 };
+
+  writeReceiptJson(evidenceDir, receipts);
+  process.exit(exitCode);
+}
+
+if (isMainScript(import.meta.url)) main();
