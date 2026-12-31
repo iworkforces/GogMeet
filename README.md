@@ -102,7 +102,7 @@ bun run merge:windows-latest-yml   # after both arches: multi-arch latest.yml
 bun run verify:windows-release     # inventory (+ REQUIRE_UPDATER_YML=1 for feed check)
 ```
 
-Set `GOOGLE_OAUTH_CLIENT_ID` when packaging Windows so Connect Google Calendar works in the shipped app.
+Set `GOOGLE_OAUTH_CLIENT_ID` when packaging Windows so Connect Google Calendar works in the shipped app. The build bakes it into the bundle; the same variable at runtime overrides it.
 
 ### Windows dogfood from source
 
