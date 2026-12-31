@@ -24,9 +24,9 @@ Electron main owns lifecycle, tray and menu, BrowserWindows, system APIs, typed 
 
 ## Lifecycle order
 
-`initializeApp(win)` creates and stores `AppGraph` before IPC, warms the calendar provider in the background, loads settings and permission status, installs the tray, wires scheduler callbacks and display-horizon refreshes, then starts scheduler and watcher. Power, shortcuts, notifications, auto-launch, and the packaged non-portable updater follow. Darwin may request not-determined calendar permission. Windows OAuth starts only from tray or Settings.
+`initializeApp(win)` creates and stores `AppGraph` before IPC, warms the calendar provider in the background, loads settings, installs the tray, starts the calendar permission check without waiting for it, wires scheduler callbacks and display-horizon refreshes, then starts scheduler and watcher. Power, shortcuts, notifications, auto-launch, and the packaged non-portable updater follow. Darwin may request not-determined calendar permission. Windows OAuth starts only from tray or Settings.
 
-`shutdownApp()` cleans up power and display-horizon listeners, destroys cached windows, stops scheduler and watcher, unregisters shortcuts, and clears the active graph. Resume and unlock invalidate the calendar permission cache, revive the watcher, and request `graph.scheduler.forcePoll({ reason: "power" })`.
+`shutdownApp()` cleans up power and display-horizon listeners, destroys cached windows, stops scheduler and watcher, unregisters shortcuts, and clears the active graph. Resume and unlock invalidate the calendar permission cache, revive the watcher, and request `graph.scheduler.forcePoll({ reason: "wake" })`, which polls again a few times until a result is complete.
 
 ## Calendar publication and automation
 
@@ -39,7 +39,7 @@ Electron main owns lifecycle, tray and menu, BrowserWindows, system APIs, typed 
 
 ## Architecture rules
 
-- `events.ts` emits `meeting-list-updated`, `calendar-status-updated`, and `power-state-changed`. Tray subscribes to the list and status events. AC/battery and resume/unlock call `forcePoll({ reason: "power" })` from lifecycle.
+- `events.ts` emits `meeting-list-updated`, `calendar-status-updated`, and `power-state-changed`. Tray subscribes to the list and status events. From lifecycle, AC/battery calls `forcePoll({ reason: "power" })` and resume/unlock `forcePoll({ reason: "wake" })`.
 - `AppGraph` owns lifecycle, IPC, tray, and shortcut dependencies. Its factory creates graph-local calendar, settings, scheduler, join, watcher, and one opener; it finalizes overrides before downstream closures use them.
 - Outside `scheduler/`, import only `scheduler/facade.ts` or use `graph.scheduler`.
 - `swift/` may be imported only by `calendar/providers/darwin-eventkit.ts` and `swift/**`. Facades must not import `swift/*` or `calendar/auth/*`.
@@ -51,7 +51,7 @@ Electron main owns lifecycle, tray and menu, BrowserWindows, system APIs, typed 
 - Use `typedHandle` and `typedSend`, and validate senders for renderer-originated IPC.
 - Meeting egress goes through the allowlisted `ShellMeetingOpener`, exposed as `graph.opener`. Explicit joins use `graph.join.byId`.
 - Renderers stay sandboxed and context-isolated with no Node integration.
-- Install the tray context menu before activation. Bus-driven rebuilds are microtask-coalesced; display-horizon ticks and the completed-history setting force an immediate rebuild.
+- Install the tray context menu before activation. Bus-driven rebuilds and display-horizon ticks are microtask-coalesced and skipped while the menu signature is unchanged; the completed-history setting and the updater label force an immediate rebuild.
 - A user tray refresh bypasses the 10-second auto, watch, and power coalesce. macOS clicks use a soft refresh; Windows also rebuilds from cache before opening its context menu.
 
 ## Packaged probes
@@ -64,8 +64,8 @@ Electron main owns lifecycle, tray and menu, BrowserWindows, system APIs, typed 
 ## Notes
 
 - Both Darwin Swift sources are packaged and `asarUnpack`ed: `googlemeet-events.swift` and `swift/event-occurrence-identity.swift`. Integrity hash digests identity + `"\n"` + events (see `swift/AGENTS.md`). PR check runs `check:swift-package-layout`.
-- Power resume/unlock and AC/battery call `forcePoll({ reason: "power" })` (not full `restartScheduler`).
+- Power resume/unlock and AC/battery call `forcePoll` (not full `restartScheduler`).
 - Google OAuth/sync/offline files use owner-only modes (`utils/secure-fs.ts`).
 - Windows Google Calendar requires `GOOGLE_OAUTH_CLIENT_ID` at runtime or package time (Settings uses user-facing copy when missing).
 - The fixture provider is available only to unpackaged builds with `GOGMEET_CALENDAR_FIXTURE`.
-- `index.ts` configures `electron-log` through `utils/log.ts` and sets Chromium `log-level=3`.
+- `index.ts` turns on the log file through `utils/log.ts` and sets Chromium `log-level=3`. Warnings and errors go through its scoped loggers, never `console` (`utils/AGENTS.md`).
