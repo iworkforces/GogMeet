@@ -3,12 +3,18 @@ import Foundation
 
 // GogMeet Swift EventKit Helper
 //
-// Two modes:
+// Four modes:
 //   1. One-shot (default): outputs one JSON array line per meeting event for today+tomorrow
 //      [uid, title, startISO, endISO, meetUrl, calendarName, isAllDay, userEmail, notes]
 //   2. Watch mode (--watch): runs indefinitely, prints `CHANGED` to stdout whenever
-//      EKEventStore broadcasts a change notification (debounced 1000ms). Exits cleanly
-//      when stdin closes (parent process death).
+//      EKEventStore broadcasts a change notification (debounced 1000ms). Never asks for
+//      access: without it the exit code is 2.
+//   3. Status mode (--status): prints one word for the calendar access. Never asks for it.
+//   4. Request mode (--request-access): asks for access if macOS has no answer yet, waits
+//      as long as the person needs, and prints the word for the result.
+//
+// Modes 2, 3 and 4 exit cleanly when stdin closes (parent process death), also while they
+// wait for a calendar service that does not answer.
 //
 // Structured exit codes (consumed by event-parser.ts via err.code):
 //   0 — success
@@ -33,12 +39,49 @@ func requestCalendarAccess(completion: @escaping (Bool) -> Void) {
     }
 }
 
-// Always signal the semaphore before exiting so the run loop never hangs
-// if exit() is intercepted (e.g. by a test harness or signal handler).
+// Do not signal `sema` here: the main thread could then finish first, with exit code 0.
 func fail(_ message: String, code: Int32) -> Never {
     fputs("error: \(message)\n", stderr)
-    sema.signal()
     exit(code)
+}
+
+// One fixed word per EventKit state, read by darwin-eventkit.ts.
+func accessWord() -> String {
+    switch EKEventStore.authorizationStatus(for: .event) {
+    case .notDetermined: return "not-determined"
+    case .restricted: return "restricted"
+    case .denied: return "denied"
+    case .fullAccess: return "full-access"
+    case .writeOnly: return "write-only"
+    @unknown default: return "unknown"
+    }
+}
+
+// Detect parent process death via stdin EOF.
+func exitWhenStdinCloses() {
+    FileHandle.standardInput.readabilityHandler = { handle in
+        let data = handle.availableData
+        if data.count == 0 {
+            exit(0)
+        }
+    }
+}
+
+// MARK: - Status mode
+if CommandLine.arguments.contains("--status") {
+    exitWhenStdinCloses()
+    print(accessWord())
+    exit(0)
+}
+
+// MARK: - Request mode
+if CommandLine.arguments.contains("--request-access") {
+    exitWhenStdinCloses()
+    requestCalendarAccess { granted in
+        print(granted ? "full-access" : accessWord())
+        exit(0)
+    }
+    RunLoop.main.run()
 }
 
 // MARK: - Watch mode
@@ -46,11 +89,11 @@ func fail(_ message: String, code: Int32) -> Never {
 // `CHANGED` on stdout (debounced). The Node.js side handles the actual event fetch via
 // its regular poll — we only signal that *something* changed.
 if CommandLine.arguments.contains("--watch") {
+    exitWhenStdinCloses()
+    // The app asks for access and starts the watch again once it has it. It logs the exit code.
+    guard accessWord() == "full-access" else { exit(2) }
     requestCalendarAccess { granted in
-        guard granted else {
-            fputs("error: calendar access denied\n", stderr)
-            exit(2)
-        }
+        if !granted { exit(2) }
     }
 
     // Debounce state — coalesce rapid consecutive change notifications into one emit.
@@ -71,14 +114,6 @@ if CommandLine.arguments.contains("--watch") {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(debounceMs), execute: work)
     }
     _ = observer  // retain
-
-    // Detect parent process death via stdin EOF.
-    FileHandle.standardInput.readabilityHandler = { handle in
-        let data = handle.availableData
-        if data.count == 0 {
-            exit(0)
-        }
-    }
 
     RunLoop.main.run()
     exit(0)
@@ -106,66 +141,10 @@ requestCalendarAccess { granted in
     }
     let events = store.events(matching: pred)
 
-    guard let meetRegex = try? NSRegularExpression(
-        pattern: #"https://meet\.google\.com/[^\s"'<>\\]+"#
-    ) else {
-        fail("could not compile meet URL regex", code: 4)
-    }
-    guard let calendlyRegex = try? NSRegularExpression(
-        pattern: #"https://calendly\.com/[^\s"'<>\\]+"#
-    ) else {
-        fail("could not compile calendly URL regex", code: 4)
-    }
-    guard let zoomRegex = try? NSRegularExpression(
-        pattern: #"https://(?:[a-zA-Z0-9-]+\.)*zoom\.us/[^\s"'<>\\]+"#
-    ) else {
-        fail("could not compile zoom URL regex", code: 4)
-    }
-    guard let teamsRegex = try? NSRegularExpression(
-        pattern: #"https://(?:teams\.microsoft\.com|teams\.live\.com)/[^\s"'<>\\]+"#
-    ) else {
-        fail("could not compile teams URL regex", code: 4)
-    }
-    guard let webexRegex = try? NSRegularExpression(
-        pattern: #"https://(?:[a-zA-Z0-9-]+\.)*webex\.com/[^\s"'<>\\]+"#
-    ) else {
-        fail("could not compile webex URL regex", code: 4)
-    }
-    guard let hrefRegex = try? NSRegularExpression(
-        pattern: #"href\s*=\s*[\"'](https://[^\"']+)[\"']"#
-    ) else {
-        fail("could not compile href URL regex", code: 4)
-    }
-    guard let bareHostRegex = try? NSRegularExpression(
-        pattern: #"(?:^|[\s\"'<>(])((?:(?:[a-zA-Z0-9-]+\.)*zoom\.us|meet\.google\.com|calendly\.com|teams\.microsoft\.com|teams\.live\.com|(?:[a-zA-Z0-9-]+\.)*webex\.com)/[^\s\"'<>\\]+)"#
-    ) else {
-        fail("could not compile bare host URL regex", code: 4)
+    guard let linkFinder = try? MeetingLinkFinder() else {
+        fail("could not compile the meeting link patterns", code: 4)
     }
     let isoFormatter = ISO8601DateFormatter()
-
-    func findMeetUrl(_ text: String?) -> String? {
-        guard let t = text else { return nil }
-        let nsRange = NSRange(t.startIndex..., in: t)
-        // Zoom → Meet → Teams → Webex → Calendly (mirrors domain url-extract)
-        let ordered = [zoomRegex, meetRegex, teamsRegex, webexRegex, calendlyRegex]
-        for regex in ordered {
-            if let match = regex.firstMatch(in: t, range: nsRange),
-               let matchRange = Range(match.range, in: t) {
-                return String(t[matchRange])
-            }
-        }
-        if let match = hrefRegex.firstMatch(in: t, range: nsRange),
-           match.numberOfRanges > 1,
-           let matchRange = Range(match.range(at: 1), in: t) {
-            return String(t[matchRange])
-        }
-        if let match = bareHostRegex.firstMatch(in: t, range: nsRange),
-           match.numberOfRanges > 1,
-           let matchRange = Range(match.range(at: 1), in: t) {
-            return "https://" + String(t[matchRange])
-        }
-        return nil
-    }
 
     for event in events {
         if event.status == .canceled { continue }
@@ -175,7 +154,9 @@ requestCalendarAccess { granted in
            self_.participantStatus == .declined {
             continue
         }
-        let url = findMeetUrl(event.url?.absoluteString) ?? findMeetUrl(event.location) ?? findMeetUrl(event.notes) ?? ""
+        // Search the full notes: in long invitations the link is often at the end.
+        let url = linkFinder.firstLink(in: [event.url?.absoluteString, event.location, event.notes]) ?? ""
+        let notes = limitedNotes(event.notes ?? "")
 
         let uid = eventRecordIdentifier(
             calendarItemIdentifier: event.calendarItemIdentifier,
@@ -202,7 +183,7 @@ requestCalendarAccess { granted in
             }
         }
 
-        let fields = [uid, title, start, end, url, calName, allDay, userEmail, event.notes ?? ""]
+        let fields = [uid, title, start, end, url, calName, allDay, userEmail, notes]
         guard let jsonData = try? JSONSerialization.data(withJSONObject: fields),
               let jsonLine = String(data: jsonData, encoding: .utf8) else {
             fail("could not serialize event", code: 4)
