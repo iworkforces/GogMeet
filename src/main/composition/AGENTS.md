@@ -15,7 +15,8 @@ This directory is the main-process composition root. It builds graph-local depen
 - `graph.calendar.getEventsResult()` returns only the enclosed `CalendarResult` for callers that need data rather than publication metadata, such as explicit join paths.
 - `CalendarResult` describes the fetch outcome. `CalendarPublication` identifies a result produced by the coordinator and is used for refresh consumers and IPC pushes. Do not collapse the two contracts.
 - The graph exposes UI snapshot reads, permission flow, disconnect, warmup, permission-cache invalidation, auto-request eligibility, and poll-level error reporting through its calendar surface.
-- `graph.scheduler.forcePoll(options?)` returns a coordinated publication or `null`. `reason: "user"` bypasses the 10-second coalesce. Display-horizon code calls `graph.scheduler.republishUiForDisplayTick()`.
+- `graph.calendar.disconnect()` wraps the calendar facade: it calls `purgeCalendarData()` on the scheduler facade before and after the provider cleanup, also when that cleanup rejects. Tray and Settings both use it. Poll errors, offline results, and expired sessions never purge.
+- `graph.scheduler.forcePoll(options?)` returns a coordinated publication or `null`. `reason: "user"` bypasses the 10-second coalesce; `reason: "wake"` retries until a result is complete. `graph.scheduler.whenFirstPollSettled()` is for the startup probe only. Display-horizon code calls `graph.scheduler.republishUiForDisplayTick()`.
 
 ## Construction and probe use
 
