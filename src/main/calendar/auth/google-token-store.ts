@@ -3,15 +3,21 @@
  * Path: {userData}/calendar-auth/google.enc
  *
  * Load failures that are not "file missing" preserve ciphertext on disk.
- * Only explicit clearGoogleTokens() / successful overwrite removes credentials.
+ * Only a clear, explicit or for tokens Google refused, or a successful overwrite removes them.
  */
 
-import { app, safeStorage } from "electron";
-import { readFile, unlink } from "node:fs/promises";
+import { app } from "electron";
 import { join } from "node:path";
 
 import { isObjectRecord } from "../../../domain/entities/type-guards.js";
-import { ensureSecureDir, writeSecureFile } from "../../utils/secure-fs.js";
+import { calendarLog } from "../../utils/log.js";
+import { serializeByPath } from "../../utils/secure-fs.js";
+import {
+  readEncryptedFile,
+  removeEncryptedFile,
+  writeEncryptedFile,
+  type EncryptedRead,
+} from "../encrypted-file.js";
 import { getGoogleOAuthClientId } from "./google-client-id.js";
 
 export const GOOGLE_AUTH_SCHEMA_VERSION = 1 as const;
@@ -29,6 +35,7 @@ export interface GoogleTokenFileV1 {
 /** Why load failed without deleting the encrypted file (when one exists). */
 export type GoogleTokenLoadFailureReason =
   | "missing"
+  | "read"
   | "secure-storage-unavailable"
   | "decrypt"
   | "malformed"
@@ -38,22 +45,6 @@ export type GoogleTokenLoadFailureReason =
 export type GoogleTokenLoadResult =
   | { kind: "ok"; tokens: GoogleTokenFileV1 }
   | { kind: "err"; reason: GoogleTokenLoadFailureReason; preservedCiphertext: boolean };
-
-const pendingMutations = new Map<string, Promise<void>>();
-
-function serializeMutation<T>(path: string, operation: () => Promise<T>): Promise<T> {
-  const previous = pendingMutations.get(path);
-  const current = previous ? previous.then(operation) : operation();
-  const settled = current.then(
-    () => undefined,
-    () => undefined,
-  );
-  pendingMutations.set(path, settled);
-  void settled.then(() => {
-    if (pendingMutations.get(path) === settled) pendingMutations.delete(path);
-  });
-  return current;
-}
 
 function authDir(): string {
   return join(app.getPath("userData"), "calendar-auth");
@@ -66,38 +57,6 @@ function tokenPath(): string {
 /** Absolute path to the encrypted token file (tests / diagnostics). */
 export function googleTokenFilePath(): string {
   return tokenPath();
-}
-
-function allowPlaintextDev(): boolean {
-  return !app.isPackaged && process.env["GOGMEET_ALLOW_PLAINTEXT_TOKENS"] === "1";
-}
-
-function encryptionAvailable(): boolean {
-  try {
-    return safeStorage.isEncryptionAvailable();
-  } catch {
-    return false;
-  }
-}
-
-function encodePayload(json: string): Buffer {
-  if (encryptionAvailable()) {
-    return safeStorage.encryptString(json);
-  }
-  if (allowPlaintextDev()) {
-    return Buffer.from(json, "utf-8");
-  }
-  throw new Error("OS secure storage is unavailable; cannot store Google OAuth tokens");
-}
-
-function decodePayload(buf: Buffer): string {
-  if (encryptionAvailable()) {
-    return safeStorage.decryptString(buf);
-  }
-  if (allowPlaintextDev()) {
-    return buf.toString("utf-8");
-  }
-  throw new Error("OS secure storage is unavailable; cannot read Google OAuth tokens");
 }
 
 function parseTokenFile(
@@ -147,47 +106,42 @@ function parseTokenFile(
   };
 }
 
-function decodeTokenFile(buf: Buffer): GoogleTokenLoadResult {
-  if (!encryptionAvailable() && !allowPlaintextDev()) {
-    return { kind: "err", reason: "secure-storage-unavailable", preservedCiphertext: true };
+function decodeTokenFile(read: EncryptedRead): GoogleTokenLoadResult {
+  if (read.kind === "missing") {
+    return { kind: "err", reason: "missing", preservedCiphertext: false };
+  }
+  if (read.kind === "err") {
+    return { kind: "err", reason: read.reason, preservedCiphertext: true };
   }
 
-  let json: string;
-  try {
-    json = decodePayload(buf);
-  } catch (err) {
-    console.warn("[calendar:auth] Failed to decrypt tokens (ciphertext preserved):", err);
-    return { kind: "err", reason: "decrypt", preservedCiphertext: true };
-  }
-
+  const unusable = (
+    reason: "malformed" | "schema-mismatch" | "client-mismatch",
+  ): GoogleTokenLoadResult => {
+    calendarLog.failing("file-content", { part: "sign-in", reason });
+    return { kind: "err", reason, preservedCiphertext: true };
+  };
   let parsed: unknown;
   try {
-    parsed = JSON.parse(json);
-  } catch (err) {
-    console.warn("[calendar:auth] Token JSON malformed (ciphertext preserved):", err);
-    return { kind: "err", reason: "malformed", preservedCiphertext: true };
+    parsed = JSON.parse(read.text);
+  } catch {
+    return unusable("malformed");
   }
 
   const tokens = parseTokenFile(parsed);
-  if (!tokens.ok) {
-    console.warn(`[calendar:auth] Token ${tokens.reason} (ciphertext preserved)`);
-    return { kind: "err", reason: tokens.reason, preservedCiphertext: true };
-  }
+  if (!tokens.ok) return unusable(tokens.reason);
+  calendarLog.working("file-content", "sign-in");
   return { kind: "ok", tokens: tokens.tokens };
 }
 
 /**
- * Load tokens with typed failure. Never unlinks the ciphertext file on
- * decrypt/malformed/schema/client/secure-storage failures.
+ * Load tokens with typed failure. Only a file that does not exist is `missing`.
+ * Never unlinks the ciphertext file on read/decrypt/malformed/schema/client/secure-storage failures.
  */
-export async function loadGoogleTokensResult(): Promise<GoogleTokenLoadResult> {
-  let buf: Buffer;
-  try {
-    buf = await readFile(tokenPath());
-  } catch {
-    return { kind: "err", reason: "missing", preservedCiphertext: false };
-  }
-  return decodeTokenFile(buf);
+export function loadGoogleTokensResult(): Promise<GoogleTokenLoadResult> {
+  const path = tokenPath();
+  return serializeByPath(path, async () =>
+    decodeTokenFile(await readEncryptedFile(path, "sign-in")),
+  );
 }
 
 /** Load tokens or null. Invalid/unreadable files are preserved, not deleted. */
@@ -209,29 +163,21 @@ function sameTokens(left: GoogleTokenFileV1, right: GoogleTokenFileV1): boolean 
 }
 
 async function currentTokensMatch(path: string, expected: GoogleTokenFileV1): Promise<boolean> {
-  let buf: Buffer;
-  try {
-    buf = await readFile(path);
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
-    throw error;
-  }
-  const result = decodeTokenFile(buf);
+  const read = await readEncryptedFile(path, "sign-in");
+  if (read.kind === "err" && read.reason === "read") throw read.error;
+  const result = decodeTokenFile(read);
   return result.kind === "ok" && sameTokens(result.tokens, expected);
 }
 
-async function persistTokens(
+function persistTokens(
   path: string,
   tokens: GoogleTokenFileV1,
-  canPersist?: () => boolean,
+  isCurrent?: () => boolean,
 ): Promise<boolean> {
-  if (canPersist && !canPersist()) return false;
-  await ensureSecureDir(authDir());
-  if (canPersist && !canPersist()) return false;
-  const encoded = encodePayload(JSON.stringify(tokens));
-  if (canPersist && !canPersist()) return false;
-  await writeSecureFile(path, encoded);
-  return true;
+  return writeEncryptedFile(path, "sign-in", JSON.stringify(tokens), {
+    unavailable: "OS secure storage is unavailable; cannot store Google OAuth tokens",
+    isCurrent,
+  });
 }
 
 /** Persist tokens (encrypted when available). */
@@ -257,7 +203,7 @@ export async function saveGoogleTokens(
   };
 
   const path = tokenPath();
-  await serializeMutation(path, async () => {
+  await serializeByPath(path, async () => {
     await persistTokens(path, payload, canPersist);
   });
 }
@@ -268,7 +214,7 @@ export async function saveGoogleTokensIfCurrent(
   isLive?: () => boolean,
 ): Promise<boolean> {
   const path = tokenPath();
-  return serializeMutation(path, async () => {
+  return serializeByPath(path, async () => {
     if (!(await currentTokensMatch(path, expected))) return false;
     return persistTokens(path, next, isLive);
   });
@@ -279,10 +225,10 @@ export async function clearGoogleTokensIfCurrent(
   isLive?: () => boolean,
 ): Promise<boolean> {
   const path = tokenPath();
-  return serializeMutation(path, async () => {
+  return serializeByPath(path, async () => {
     if (!(await currentTokensMatch(path, expected))) return false;
     if (isLive && !isLive()) return false;
-    await unlink(path);
+    await removeEncryptedFile(path, "sign-in");
     return true;
   });
 }
@@ -290,12 +236,5 @@ export async function clearGoogleTokensIfCurrent(
 /** Delete token file if present. */
 export async function clearGoogleTokens(): Promise<void> {
   const path = tokenPath();
-  await serializeMutation(path, async () => {
-    try {
-      await unlink(path);
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
-      throw error;
-    }
-  });
+  await serializeByPath(path, () => removeEncryptedFile(path, "sign-in"));
 }

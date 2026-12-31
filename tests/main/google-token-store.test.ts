@@ -2,8 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { captureLog } from "../helpers/main-log.js";
+import { fsError, type FsHook } from "./fs-hook.js";
 
-const { appState, encryptMock, decryptMock, encryptionOn, writeGate } = vi.hoisted(() => ({
+const { appState, encryptMock, decryptMock, encryptionOn, writeGate, fsHook } = vi.hoisted(() => ({
+  fsHook: { at: undefined } as FsHook,
   appState: { isPackaged: false, userData: "" },
   encryptMock: vi.fn((s: string) => Buffer.from(`enc:${s}`, "utf-8")),
   decryptMock: vi.fn((b: Buffer) => {
@@ -16,6 +19,11 @@ const { appState, encryptMock, decryptMock, encryptionOn, writeGate } = vi.hoist
     release: undefined as undefined | Promise<void>,
   },
 }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const { hookFs } = await import("./fs-hook.js");
+  return hookFs(await importOriginal<typeof import("node:fs/promises")>(), fsHook);
+});
 
 vi.mock("../../src/main/utils/secure-fs.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/main/utils/secure-fs.js")>();
@@ -40,9 +48,12 @@ vi.mock("electron", () => ({
     },
   },
   safeStorage: {
-    isEncryptionAvailable: () => encryptionOn.value,
-    encryptString: encryptMock,
-    decryptString: decryptMock,
+    isAsyncEncryptionAvailable: async () => encryptionOn.value,
+    encryptStringAsync: async (text: string) => encryptMock(text),
+    decryptStringAsync: async (data: Buffer) => ({
+      shouldReEncrypt: false,
+      result: decryptMock(data),
+    }),
   },
 }));
 
@@ -56,6 +67,7 @@ describe("google-token-store", () => {
     encryptionOn.value = true;
     writeGate.entered = undefined;
     writeGate.release = undefined;
+    fsHook.at = undefined;
     encryptMock.mockClear();
     decryptMock.mockClear();
     encryptMock.mockImplementation((s: string) => Buffer.from(`enc:${s}`, "utf-8"));
@@ -280,6 +292,7 @@ describe("google-token-store", () => {
       expiryMs: Date.now() + 99999,
     });
     const before = await readFile(store.googleTokenFilePath());
+    const lines = captureLog();
     decryptMock.mockReturnValueOnce("not-json");
     expect(await store.loadGoogleTokens()).toBeNull();
     const after = await readFile(store.googleTokenFilePath());
@@ -291,6 +304,7 @@ describe("google-token-store", () => {
       reason: "malformed",
       preservedCiphertext: true,
     });
+    expect(lines).toEqual(["[warn] (calendar) file-content-failed part=sign-in reason=malformed"]);
   });
 
   it("preserves ciphertext when decrypt throws", async () => {
@@ -332,6 +346,39 @@ describe("google-token-store", () => {
     expect(Buffer.compare(before, after)).toBe(0);
   });
 
+  it.each([
+    ["a permission error", "EACCES"],
+    ["an I/O error", "EIO"],
+  ])("reports %s as an unreadable file and leaves the ciphertext alone", async (_label, code) => {
+    const { readFile } = await import("node:fs/promises");
+    const store = await import("../../src/main/calendar/auth/google-token-store.js");
+    await store.saveGoogleTokens({ accessToken: "a", refreshToken: "r", expiryMs: 1 });
+    const before = await readFile(store.googleTokenFilePath());
+
+    fsHook.at = (step) => {
+      if (step === "read") throw fsError(code);
+    };
+    expect(await store.loadGoogleTokensResult()).toEqual({
+      kind: "err",
+      reason: "read",
+      preservedCiphertext: true,
+    });
+    expect(await store.loadGoogleTokens()).toBeNull();
+
+    fsHook.at = undefined;
+    expect(await readFile(store.googleTokenFilePath())).toEqual(before);
+    expect(await store.loadGoogleTokensResult()).toMatchObject({ kind: "ok" });
+  });
+
+  it("reports missing tokens only when the file does not exist", async () => {
+    const store = await import("../../src/main/calendar/auth/google-token-store.js");
+    expect(await store.loadGoogleTokensResult()).toEqual({
+      kind: "err",
+      reason: "missing",
+      preservedCiphertext: false,
+    });
+  });
+
   it("save throws when client id missing", async () => {
     delete process.env["GOOGLE_OAUTH_CLIENT_ID"];
     vi.resetModules();
@@ -358,6 +405,50 @@ describe("google-token-store", () => {
     expect(encryptMock).not.toHaveBeenCalled();
     const loaded = await store.loadGoogleTokens();
     expect(loaded?.accessToken).toBe("plain");
+  });
+
+  it.each([
+    [
+      "the key is away for now",
+      "safeStorage.decryptStringAsync is temporarily unavailable. Please try again.",
+      "secure-storage-unavailable",
+    ],
+    [
+      "the key does not fit",
+      "Error while decrypting the ciphertext provided to safeStorage.decryptStringAsync.",
+      "decrypt",
+    ],
+  ])("tells apart why a file stays closed: %s", async (_label, message, reason) => {
+    const { readFile } = await import("node:fs/promises");
+    const store = await import("../../src/main/calendar/auth/google-token-store.js");
+    await store.saveGoogleTokens({ accessToken: "a", refreshToken: "r", expiryMs: 1 });
+    const before = await readFile(store.googleTokenFilePath());
+    decryptMock.mockImplementation(() => {
+      throw new Error(message);
+    });
+
+    expect(await store.loadGoogleTokensResult()).toEqual({
+      kind: "err",
+      reason,
+      preservedCiphertext: true,
+    });
+    expect(await readFile(store.googleTokenFilePath())).toEqual(before);
+  });
+
+  it("writes nothing when the system has no key to encrypt with", async () => {
+    // Electron answers "available" once it has looked for a key, whether or not it found one.
+    appState.isPackaged = true;
+    encryptMock.mockImplementation(() => {
+      throw new Error("Error while encrypting the text provided to safeStorage.encryptStringAsync.");
+    });
+    const steps: string[] = [];
+    fsHook.at = (step) => void steps.push(step);
+    const store = await import("../../src/main/calendar/auth/google-token-store.js");
+
+    await expect(
+      store.saveGoogleTokens({ accessToken: "a", refreshToken: "r", expiryMs: 1 }),
+    ).rejects.toThrow("OS secure storage is unavailable; cannot store Google OAuth tokens");
+    expect(steps).toEqual([]);
   });
 
   it("save fails closed when packaged without encryption", async () => {
