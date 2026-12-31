@@ -1,11 +1,22 @@
-import { access, mkdir, readFile, copyFile, writeFile } from "node:fs/promises";
+import {
+  access,
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { chmod as chmodCb } from "node:fs";
 import { constants } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { swiftLog } from "../utils/log.js";
 
 // Use the callback-based chmod from `node:fs` (separately promisified) so that
 // test suites which only mock `node:fs/promises` can still load this module.
@@ -35,43 +46,27 @@ export const BINARY_DIR: string = join(tmpdir(), "googlemeet");
 export const BINARY_PATH: string = join(BINARY_DIR, "googlemeet-events");
 export const COMPILED_SWIFT_SOURCE_PATH: string = join(BINARY_DIR, "googlemeet-events.swift");
 
+/** Follows the name of the bundled helper; the file holds the hash of the sources it was built from. */
+const BUNDLED_HASH_SUFFIX = ".source.hash";
+
 /**
- * Optional prebuilt helper shipped in the app bundle (Resources/).
- * Prefer this when present and executable; fall back to compile-on-device.
- *
- * `options` is for tests / rare callers that need to force packaged resolution
- * without living under an asar path.
+ * Where a packaged app has its prebuilt helper (scripts/swift-helper-package.mjs puts it there).
+ * `null` in dev mode. `options` lets tests ask for another app than the running one.
  */
 export function resolveBundledHelperPath(options?: {
   packaged?: boolean;
   resourcesPath?: string;
   arch?: string;
 }): string | null {
-  const packaged = options?.packaged ?? isPackaged;
-  if (!packaged) return null;
-  try {
-    const resources = options?.resourcesPath ?? process.resourcesPath;
-    if (typeof resources !== "string" || resources.length === 0) return null;
-    // Prefer arch-specific name, then generic.
-    const arch = (options?.arch ?? process.arch) === "arm64" ? "arm64" : "x64";
-    const candidates = [
-      join(resources, `googlemeet-events-${arch}`),
-      join(resources, "googlemeet-events"),
-      join(resources, "helpers", `googlemeet-events-${arch}`),
-      join(resources, "helpers", "googlemeet-events"),
-    ];
-    return candidates[0] ?? null;
-  } catch {
-    return null;
-  }
+  if (!(options?.packaged ?? isPackaged)) return null;
+  const resources = options?.resourcesPath ?? process.resourcesPath;
+  if (typeof resources !== "string" || resources.length === 0) return null;
+  const arch = (options?.arch ?? process.arch) === "arm64" ? "arm64" : "x64";
+  return join(resources, `googlemeet-events-${arch}`);
 }
 
 /** Sidecar file storing the SHA-256 hash of the Swift source used for the current binary */
 export const HASH_PATH: string = join(BINARY_DIR, "source.hash");
-
-function logError(error: unknown): void {
-  console.error("[binary-manager]", error);
-}
 
 export async function computeSwiftSourceHash(swiftSrc: string): Promise<string> {
   const content = await readFile(swiftSrc);
@@ -145,10 +140,11 @@ export async function ensureSecureCacheDir(): Promise<void> {
   // Belt-and-suspenders: mkdir's mode is masked by umask, so chmod explicitly.
   try {
     await chmod(BINARY_DIR, 0o700);
+    swiftLog.working("cache-lockdown", "folder");
   } catch (err) {
     // Permission tightening failure is logged but non-fatal — the directory
     // still works, just with default ACLs.
-    logError(err);
+    swiftLog.failing("cache-lockdown", { part: "folder", error: err });
   }
 }
 
@@ -156,8 +152,9 @@ export async function ensureSecureCacheDir(): Promise<void> {
 export async function lockdownBinary(path: string): Promise<void> {
   try {
     await chmod(path, 0o700);
+    swiftLog.working("cache-lockdown", "helper");
   } catch (err) {
-    logError(err);
+    swiftLog.failing("cache-lockdown", { part: "helper", error: err });
   }
 }
 
@@ -171,30 +168,61 @@ export async function isBinaryExecutable(): Promise<boolean> {
   }
 }
 
-/**
- * Copy the first executable bundled-helper candidate into the secure cache.
- * Records `sourceHash` when provided so ensureBinary does not immediately recompile.
- */
-export async function installBundledHelperCandidates(
-  paths: readonly string[],
-  sourceHash?: string,
-): Promise<boolean> {
-  for (const p of paths) {
-    try {
-      await access(p, constants.X_OK);
-      await ensureSecureCacheDir();
-      await copyFile(p, BINARY_PATH);
-      await lockdownBinary(BINARY_PATH);
-      if (sourceHash !== undefined && sourceHash.length > 0) {
-        await writeFile(HASH_PATH, sourceHash, "utf-8");
-      }
-      console.log("[binary-manager] Using bundled Swift helper");
-      return true;
-    } catch {
-      // try next
+const STAGED_BINARY_RE = /^googlemeet-events\..+\.tmp$/;
+
+/** A new name in the secure cache dir for a helper that is still being written. */
+export function createStagedBinaryPath(): string {
+  return `${BINARY_PATH}.${randomUUID()}.tmp`;
+}
+
+/** Remove staged helpers: the one from a failed build, and any that a crash left behind. */
+export async function removeStagedBinaries(): Promise<void> {
+  try {
+    for (const name of await readdir(BINARY_DIR)) {
+      if (STAGED_BINARY_RE.test(name)) await unlink(join(BINARY_DIR, name));
     }
+    swiftLog.working("cache-cleanup");
+  } catch (err) {
+    swiftLog.failing("cache-cleanup", { error: err });
   }
-  return false;
+}
+
+/**
+ * Give a finished helper its final name. The hash follows the rename: a crash between
+ * the two leads to a rebuild, never to a hash that vouches for another binary.
+ */
+export async function publishStagedBinary(stagedPath: string, sourceHash: string): Promise<void> {
+  await lockdownBinary(stagedPath);
+  await rename(stagedPath, BINARY_PATH);
+  await writeFile(HASH_PATH, sourceHash, "utf-8");
+}
+
+/**
+ * Copy the bundled helper into the secure cache if it was built from these sources.
+ * The copy stays as it is: packaging has stripped and signed it already.
+ */
+export async function installBundledHelper(
+  bundledPath: string,
+  sourceHash: string,
+): Promise<boolean> {
+  try {
+    const bundledHash = (await readFile(bundledPath + BUNDLED_HASH_SUFFIX, "utf-8")).trim();
+    if (bundledHash !== sourceHash) {
+      swiftLog.failing("bundled-helper", { reason: "other-sources" });
+      return false;
+    }
+    const stagedPath = createStagedBinaryPath();
+    await copyFile(bundledPath, stagedPath);
+    await publishStagedBinary(stagedPath, sourceHash);
+    console.log("[binary-manager] Using bundled Swift helper");
+    swiftLog.working("bundled-helper");
+    return true;
+  } catch (err) {
+    swiftLog.failing("bundled-helper", { error: err });
+    return false;
+  } finally {
+    await removeStagedBinaries();
+  }
 }
 
 /**
@@ -210,7 +238,7 @@ export async function verifyBinaryHash(): Promise<boolean> {
     const storedHash = (await readFile(HASH_PATH, "utf-8")).trim();
     return storedHash === expectedHash;
   } catch (err) {
-    logError(err);
+    swiftLog.warn("helper-hash-unreadable", { error: err });
     return false;
   }
 }
