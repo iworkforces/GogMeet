@@ -1,5 +1,5 @@
 import { app, clipboard, type MenuItemConstructorOptions } from "electron";
-import { formatMeetingTime, startOfDay, startOfTomorrow } from "../../domain/services/time.js";
+import { formatMeetingTime, startOfTomorrow } from "../../domain/services/time.js";
 import type { MeetingEvent } from "../../domain/entities/meeting-event.js";
 import type { CalendarUiState } from "../../domain/entities/calendar-ui-state.js";
 import { pickJoinTarget } from "../../domain/services/pick-join-target.js";
@@ -58,23 +58,25 @@ export interface MenuCallbacks {
   getUpdaterPresentation?: () => { label: string; enabled: boolean };
 }
 
+function deniedRows(): MenuItemConstructorOptions[] {
+  return [
+    {
+      label: "Calendar access denied",
+      enabled: false,
+    },
+    {
+      label: "Open Calendar Privacy Settings…",
+      click: () => {
+        void openSystemSettings("calendars");
+      },
+    },
+    { type: "separator" },
+  ];
+}
+
 function statusRows(status: CalendarStatus): MenuItemConstructorOptions[] {
   if (status.kind !== "err") return [];
-  if (status.code === "permission-denied") {
-    return [
-      {
-        label: "Calendar access denied",
-        enabled: false,
-      },
-      {
-        label: "Open Calendar Privacy Settings…",
-        click: () => {
-          void openSystemSettings("calendars");
-        },
-      },
-      { type: "separator" },
-    ];
-  }
+  if (status.code === "permission-denied") return deniedRows();
   if (status.code === "no-calendars") {
     return [{ label: "No calendars available", enabled: false }, { type: "separator" }];
   }
@@ -156,7 +158,6 @@ function meetingDayRows(
 ): MenuItemConstructorOptions[] {
   const now = new Date();
   const nowMs = now.getTime();
-  const todayStart = startOfDay(now);
   const tomorrowStart = startOfTomorrow();
   const dayAfterStart = new Date(tomorrowStart);
   dayAfterStart.setDate(dayAfterStart.getDate() + 1);
@@ -170,7 +171,7 @@ function meetingDayRows(
 
   const todayEvents = upcoming.filter((e) => {
     const d = new Date(e.startDate);
-    return d >= todayStart && d < tomorrowStart;
+    return d < tomorrowStart;
   });
   const tomorrowEvents = upcoming.filter((e) => {
     const d = new Date(e.startDate);
@@ -260,7 +261,6 @@ export function buildMeetingMenuTemplate(
 ): MenuItemConstructorOptions[] {
   const now = new Date();
   const nowMs = now.getTime();
-  const todayStart = startOfDay(now);
   const tomorrowStart = startOfTomorrow();
   const dayAfterStart = new Date(tomorrowStart);
   dayAfterStart.setDate(dayAfterStart.getDate() + 1);
@@ -275,7 +275,7 @@ export function buildMeetingMenuTemplate(
   } else if (upcoming.length > 0 || history.length > 0) {
     const todayEvents = upcoming.filter((e) => {
       const d = new Date(e.startDate);
-      return d >= todayStart && d < tomorrowStart;
+      return d < tomorrowStart;
     });
     const tomorrowEvents = upcoming.filter((e) => {
       const d = new Date(e.startDate);
@@ -307,6 +307,13 @@ export function buildMeetingMenuTemplate(
 
   items.push(...footerItems(events, callbacks));
   return items;
+}
+
+/** Menu for the time until something is known about the calendar. */
+export function buildCheckingTrayMenuTemplate(
+  callbacks: MenuCallbacks,
+): MenuItemConstructorOptions[] {
+  return [{ label: "Checking your calendar…", enabled: false }, ...footerItems([], callbacks)];
 }
 
 /**
@@ -356,7 +363,8 @@ export function buildCalendarTrayMenuTemplate(
       items.push({ label: `Connected as ${ui.accountEmail}`, enabled: false });
     }
   } else {
-    items.push(...statusRows(status));
+    // The permission check can answer before the first poll has a status.
+    items.push(...(ui.permission === "denied" ? deniedRows() : statusRows(status)));
   }
 
   if (ui.phase === "error" && (!ui.events || ui.events.length === 0)) {

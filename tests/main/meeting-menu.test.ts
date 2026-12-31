@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { MenuItemConstructorOptions } from "electron";
 import type { MeetingEvent } from "../../src/domain/entities/meeting-event.js";
-import { CALENDAR_LIMITED_COPY } from "../../src/domain/entities/calendar-ui-state.js";
+import {
+  CALENDAR_LIMITED_COPY,
+  defaultCalendarUiState,
+  type CalendarUiState,
+} from "../../src/domain/entities/calendar-ui-state.js";
 import { truncateMiddle } from "../../src/domain/services/truncate-middle.js";
 import { createMockEvent, asTestIsoUtc } from "../helpers/test-utils.js";
 
@@ -444,6 +448,32 @@ describe("buildMeetingMenuTemplate", () => {
       });
       expect(findItemContaining(items, titleLabel("Afternoon Sync"))).toBeUndefined();
       expect(findItemContaining(items, "In progress")).toBeUndefined();
+    });
+
+    it("keeps a meeting that began yesterday and is still running under Today", async () => {
+      const { buildCalendarTrayMenuTemplate } =
+        await import("../../src/main/menu/meeting-menu.js");
+      const started = todayAt(23, 0);
+      started.setDate(started.getDate() - 1);
+      const event = makeEvent({
+        title: "Night shift",
+        startDate: asTestIsoUtc(started.toISOString()),
+        endDate: asTestIsoUtc(todayAt(15, 0).toISOString()),
+      });
+      const ui: CalendarUiState = {
+        ...defaultCalendarUiState(),
+        permission: "granted",
+        phase: "ready",
+        events: [event],
+      };
+
+      for (const items of [
+        buildMeetingMenuTemplate([event], true, baseCallbacks),
+        buildCalendarTrayMenuTemplate(ui, true, baseCallbacks),
+      ]) {
+        expect(items[0]?.label).toBe("Today");
+        expect(items[1]?.label).toMatch(/^Night shift .*In progress$/);
+      }
     });
   });
 
