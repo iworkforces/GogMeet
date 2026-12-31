@@ -2,22 +2,26 @@
  * Parent-side launch/cleanup for packaged performance probes.
  * Trusts only script-level --output-dir; product writes fixed JSONL under isolated userData.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   rmSync,
   existsSync,
   mkdirSync,
   copyFileSync,
+  readFileSync,
   readdirSync,
   statSync,
 } from "node:fs";
 import { join, basename, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { blocked, protocolFailure } from "./stats.mjs";
 
 export const PERF_PROBE_USER_DATA_PREFIX = "gogmeet-perf-probe-";
 export const PERF_TRACE_FILENAME = "gogmeet-perf-trace-v1.jsonl";
 export const DEFAULT_PROBE_TIMEOUT_MS = 90_000;
+/** Time a probe has to quit after its limit before it is killed. */
+export const KILL_GRACE_MS = 5_000;
 
 export const PERF_PROBE_MODES = new Set(["startup", "tray", "alert", "safe-storage"]);
 
@@ -54,7 +58,20 @@ export function cleanupProbeUserDataDir(root) {
   if (resolved !== tmp && !resolved.startsWith(tmpPrefix)) {
     throw new Error(`Refusing to delete path outside tmpdir: ${resolved}`);
   }
-  rmSync(resolved, { recursive: true, force: true });
+  // Helper processes may still be closing files for a moment after the app has gone.
+  rmSync(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
+
+/**
+ * End a probe that passed its limit. Windows has no SIGTERM, and a plain kill there leaves
+ * Electron's helper processes behind, so the whole tree goes at once.
+ */
+function endProbe(child, signal) {
+  if (process.platform === "win32") {
+    const tree = ["/PID", String(child.pid), "/T", "/F"];
+    if (spawnSync("taskkill", tree, { stdio: "ignore" }).status === 0) return;
+  }
+  child.kill(signal);
 }
 
 /**
@@ -66,7 +83,7 @@ export function cleanupProbeUserDataDir(root) {
  * @param {string} opts.outputDir - trusted script-level evidence dir
  * @param {number} [opts.timeoutMs]
  * @param {Record<string, string>} [opts.env]
- * @returns {Promise<{ status: 'ok'|'blocked'|'timeout'|'crash', exitCode: number|null, tracePath: string|null, userDataDir: string }>}
+ * @returns {Promise<{ status: 'ok'|'blocked'|'timeout'|'crash', exitCode: number|null, tracePath: string|null, userDataDir: string, reason?: string }>}
  */
 export async function launchPackagedProbe(opts) {
   const {
@@ -107,53 +124,39 @@ export async function launchPackagedProbe(opts) {
     GOGMEET_PERF_TRACE: "1",
   };
 
-  const args = [`--user-data-dir=${userDataDir}`, ...appArgs];
+  const args = [...appArgs, `--user-data-dir=${userDataDir}`];
 
   return await new Promise((resolvePromise) => {
-    let settled = false;
-    const child = spawn(electronPath, args, {
-      env: childEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    // Nobody reads the probe's output, and a full pipe would block it.
+    const child = spawn(electronPath, args, { env: childEnv, stdio: "ignore" });
 
-    const killEscalation = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      setTimeout(() => {
-        try {
-          if (!child.killed) child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }, 5_000).unref?.();
-    };
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      killEscalation();
+    let timedOut = false;
+    let killTimer;
+    const limitTimer = setTimeout(() => {
+      timedOut = true;
+      endProbe(child, "SIGTERM");
+      killTimer = setTimeout(() => {
+        // `child.killed` only says that a signal was sent, not that the process has ended.
+        if (child.exitCode === null && child.signalCode === null) endProbe(child, "SIGKILL");
+      }, KILL_GRACE_MS);
     }, timeoutMs);
 
+    const settle = (outcome) => {
+      clearTimeout(limitTimer);
+      clearTimeout(killTimer);
+      resolvePromise({ ...outcome, userDataDir });
+    };
+
     child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise({
+      settle({
         status: "crash",
         exitCode: null,
         tracePath: null,
-        userDataDir,
-        reason: err.message,
+        reason: `spawn-failed:${err.code}`,
       });
     });
 
-    child.on("exit", (code, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-
+    child.on("exit", (code) => {
       const src = join(userDataDir, PERF_TRACE_FILENAME);
       let tracePath = null;
       if (existsSync(src)) {
@@ -166,41 +169,22 @@ export async function launchPackagedProbe(opts) {
         }
       }
 
-      if (signal === "SIGTERM" || signal === "SIGKILL") {
-        resolvePromise({
-          status: "timeout",
+      if (timedOut) {
+        // Whatever the exit looked like: Electron answers SIGTERM with an orderly quit and code 0.
+        settle({ status: "timeout", exitCode: code, tracePath });
+      } else if (code === 2) {
+        settle({ status: "blocked", exitCode: code, tracePath, reason: "probe-preflight-refused" });
+      } else if (code === 0 && tracePath) {
+        settle({ status: "ok", exitCode: code, tracePath });
+      } else {
+        // Exit 0 without a valid trace is a protocol failure, not success.
+        settle({
+          status: "crash",
           exitCode: code,
           tracePath,
-          userDataDir,
+          ...(code === 0 ? { reason: "missing-trace" } : {}),
         });
-        return;
       }
-      if (code === 2) {
-        resolvePromise({
-          status: "blocked",
-          exitCode: code,
-          tracePath,
-          userDataDir,
-        });
-        return;
-      }
-      if (code === 0 && tracePath) {
-        resolvePromise({
-          status: "ok",
-          exitCode: code,
-          tracePath,
-          userDataDir,
-        });
-        return;
-      }
-      // Exit 0 without a valid trace is a protocol failure, not success.
-      resolvePromise({
-        status: code === 0 ? "crash" : "crash",
-        exitCode: code,
-        tracePath,
-        userDataDir,
-        reason: code === 0 ? "missing-trace" : undefined,
-      });
     });
   });
 }
@@ -215,6 +199,49 @@ export async function withPackagedProbe(opts) {
   } finally {
     cleanupProbeUserDataDir(userDataDir);
   }
+}
+
+/**
+ * Launch one probe and parse its trace. Only a probe that finished within its limit is parsed;
+ * the trace of any other stays in the output folder for inspection.
+ * @param {object} opts - options of `launchPackagedProbe`, and `parse` for the JSONL text
+ */
+export async function runProbe({ parse, ...launch }) {
+  let result;
+  try {
+    result = await withPackagedProbe(launch);
+  } catch (err) {
+    console.error(err);
+    return protocolFailure("probe-launcher-error");
+  }
+  if (result.status === "ok") return parse(readFileSync(result.tracePath, "utf8"));
+  const reason = result.reason ?? result.status;
+  // Without an exit code nothing was launched; a probe that refused to run is a failure.
+  return result.status === "blocked" && result.exitCode === null
+    ? blocked(reason)
+    : protocolFailure(reason);
+}
+
+/**
+ * Rows of a complete trace, without the closing row that proves it is complete.
+ * @param {string} jsonlText
+ */
+export function readTraceRows(jsonlText) {
+  const rows = [];
+  for (const line of jsonlText.split("\n")) {
+    if (line.trim() === "") continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      return protocolFailure("malformed-jsonl");
+    }
+    if (row === null || typeof row !== "object") return protocolFailure("malformed-jsonl");
+    rows.push(row);
+  }
+  const data = rows.filter((row) => row.operation !== "probe-terminal");
+  if (data.length === rows.length) return protocolFailure("missing-terminal");
+  return { ok: true, rows: data };
 }
 
 /** Inventory helper for tests. */
