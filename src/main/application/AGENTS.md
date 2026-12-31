@@ -44,7 +44,7 @@ application/
 
 ## Rules
 
-- Ports are TypeScript interfaces. Use cases depend on ports and `src/domain`, never concrete adapters.
+- Ports are TypeScript interfaces. Use cases depend on ports, `src/domain` and `platform/os.ts`, never concrete adapters.
 - `CalendarPort.getEvents` requires `AbortSignal`. The coordinator passes it through to the use case and provider so cancellation reaches the boundary.
 - Provider optionals on `CalendarPort` include watch, disconnect, warmup, account label, OAuth state, and watch revival.
 - `SchedulerPort` and `ClockPort` have no production importer. Join takes `JoinMeetingDeps`. The watcher calls facade `forcePoll`, which returns `Promise<CalendarPublication | null>`.
