@@ -8,6 +8,7 @@ import {
   asTestIsoUtc,
   asTestEventId,
 } from "../helpers/test-utils.js";
+import { captureLog } from "../helpers/main-log.js";
 
 const { appState, encryptMock, decryptMock, encryptionAvailable } = vi.hoisted(() => ({
   appState: { isPackaged: false, userData: "" },
@@ -27,9 +28,12 @@ vi.mock("electron", () => ({
     getPath: (name: string) => (name === "userData" ? appState.userData : "/tmp"),
   },
   safeStorage: {
-    isEncryptionAvailable: () => encryptionAvailable.value,
-    encryptString: encryptMock,
-    decryptString: decryptMock,
+    isAsyncEncryptionAvailable: async () => encryptionAvailable.value,
+    encryptStringAsync: async (text: string) => encryptMock(text),
+    decryptStringAsync: async (data: Buffer) => ({
+      shouldReEncrypt: false,
+      result: decryptMock(data),
+    }),
   },
 }));
 
@@ -240,11 +244,12 @@ describe("offline-cache", () => {
     const { saveOfflineCache, loadOfflineCache } = await import(
       "../../src/main/calendar/offline-cache.js"
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     await saveOfflineCache([createMockEvent()]);
-    expect(warn).toHaveBeenCalled();
+    expect(lines).toEqual([
+      "[warn] (calendar) file-write-failed part=offline-cache error=SecureStorageUnavailableError message=[redacted]",
+    ]);
     expect(await loadOfflineCache()).toBeNull();
-    warn.mockRestore();
   });
 
   it("clearOfflineCache removes file and ignores missing", async () => {
@@ -302,19 +307,19 @@ describe("offline-cache", () => {
     const { saveOfflineCache, loadOfflineCache } = await import(
       "../../src/main/calendar/offline-cache.js"
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     await saveOfflineCache([createMockEvent()], Number.NaN);
     await saveOfflineCache([createMockEvent()], Date.now() + 60 * 60_000);
-    expect(warn).toHaveBeenCalled();
+    const refused = "[warn] (calendar) cache-time-invalid";
+    expect(lines).toEqual([refused, refused]);
     expect(await loadOfflineCache()).toBeNull();
-    warn.mockRestore();
   });
 
   it("treats encryptionAvailable throw as unavailable", async () => {
     const { safeStorage } = await import("electron");
-    vi.spyOn(safeStorage, "isEncryptionAvailable").mockImplementation(() => {
-      throw new Error("secure storage probe failed");
-    });
+    vi.spyOn(safeStorage, "isAsyncEncryptionAvailable").mockRejectedValue(
+      new Error("secure storage probe failed"),
+    );
     process.env["GOGMEET_ALLOW_PLAINTEXT_TOKENS"] = "1";
     appState.isPackaged = false;
     const { saveOfflineCache, loadOfflineCache } = await import(

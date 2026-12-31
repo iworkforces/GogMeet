@@ -7,16 +7,17 @@
  * Load rejects unversioned/unknown/corrupt/future metadata and filters ended events.
  */
 
-import { app, safeStorage } from "electron";
-import { readFile, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { app } from "electron";
+import { join } from "node:path";
 
 import type { MeetingEvent } from "../../domain/entities/meeting-event.js";
 import { isValidCalendarTimestamp } from "../../domain/entities/calendar-result.js";
 import { isObjectRecord } from "../../domain/entities/type-guards.js";
 import { asEventId, asIsoUtc } from "../../domain/entities/brand.js";
 import { validateMeetUrl } from "../../domain/services/url-validation.js";
-import { ensureSecureDir, writeSecureFile } from "../utils/secure-fs.js";
+import { calendarLog } from "../utils/log.js";
+import { serializeByPath } from "../utils/secure-fs.js";
+import { readEncryptedFile, removeEncryptedFile, writeEncryptedFile } from "./encrypted-file.js";
 
 export const OFFLINE_CACHE_SCHEMA_VERSION = 1 as const;
 
@@ -29,21 +30,6 @@ export interface OfflineCachePayload {
   readonly events: MeetingEvent[];
 }
 
-const pendingByPath = new Map<string, Promise<void>>();
-
-function serialize<T>(path: string, operation: () => Promise<T>): Promise<T> {
-  const result = (pendingByPath.get(path) ?? Promise.resolve()).then(operation);
-  const settled = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  pendingByPath.set(path, settled);
-  void settled.then(() => {
-    if (pendingByPath.get(path) === settled) pendingByPath.delete(path);
-  });
-  return result;
-}
-
 function cachePath(): string {
   return join(app.getPath("userData"), "calendar-cache.enc");
 }
@@ -51,30 +37,6 @@ function cachePath(): string {
 /** Absolute path for tests / diagnostics. */
 export function offlineCacheFilePath(): string {
   return cachePath();
-}
-
-function allowPlaintextDev(): boolean {
-  return !app.isPackaged && process.env["GOGMEET_ALLOW_PLAINTEXT_TOKENS"] === "1";
-}
-
-function encryptionAvailable(): boolean {
-  try {
-    return safeStorage.isEncryptionAvailable();
-  } catch {
-    return false;
-  }
-}
-
-function encode(json: string): Buffer {
-  if (encryptionAvailable()) return safeStorage.encryptString(json);
-  if (allowPlaintextDev()) return Buffer.from(json, "utf-8");
-  throw new Error("OS secure storage unavailable for calendar cache");
-}
-
-function decode(buf: Buffer): string {
-  if (encryptionAvailable()) return safeStorage.decryptString(buf);
-  if (allowPlaintextDev()) return buf.toString("utf-8");
-  throw new Error("OS secure storage unavailable for calendar cache");
 }
 
 function mapEvent(raw: unknown): MeetingEvent | null {
@@ -128,9 +90,9 @@ function filterActiveEvents(events: MeetingEvent[], nowMs: number): MeetingEvent
  */
 async function readCache(path: string, nowMs: number): Promise<OfflineCachePayload | null> {
   try {
-    const buf = await readFile(path);
-    const json = decode(buf);
-    const parsed: unknown = JSON.parse(json);
+    const read = await readEncryptedFile(path, "offline-cache");
+    if (read.kind !== "ok") return null;
+    const parsed: unknown = JSON.parse(read.text);
     if (!isObjectRecord(parsed)) return null;
 
     // Reject unversioned / legacy {savedAt,events} and unknown versions.
@@ -161,7 +123,7 @@ async function readCache(path: string, nowMs: number): Promise<OfflineCachePaylo
 
 export function loadOfflineCache(nowMs: number = Date.now()): Promise<OfflineCachePayload | null> {
   const path = cachePath();
-  return serialize(path, () => readCache(path, nowMs));
+  return serializeByPath(path, () => readCache(path, nowMs));
 }
 
 /**
@@ -175,12 +137,12 @@ export async function saveOfflineCache(
 ): Promise<void> {
   const path = cachePath();
   const snapshot = [...events];
-  await serialize(path, async () => {
+  await serializeByPath(path, async () => {
     if (isCurrent && !isCurrent()) return;
     try {
       const now = Date.now();
       if (!isValidCalendarTimestamp(observedAt, now)) {
-        console.warn("[calendar:cache] Refusing to save cache with invalid observedAt");
+        calendarLog.warn("cache-time-invalid");
         return;
       }
       const payload: OfflineCachePayload = {
@@ -189,23 +151,17 @@ export async function saveOfflineCache(
         cachedAt: now,
         events: snapshot,
       };
-      await ensureSecureDir(dirname(path));
-      if (isCurrent && !isCurrent()) return;
-      await writeSecureFile(path, encode(JSON.stringify(payload)));
-    } catch (err) {
-      console.warn("[calendar:cache] Failed to save offline cache:", err);
+      await writeEncryptedFile(path, "offline-cache", JSON.stringify(payload), {
+        unavailable: "OS secure storage unavailable for calendar cache",
+        isCurrent,
+      });
+    } catch {
+      // The write has been logged, and the cache is only a help.
     }
   });
 }
 
 export function clearOfflineCache(): Promise<void> {
   const path = cachePath();
-  return serialize(path, async () => {
-    try {
-      await unlink(path);
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
-      throw error;
-    }
-  });
+  return serializeByPath(path, () => removeEncryptedFile(path, "offline-cache"));
 }
