@@ -33,6 +33,11 @@ export class SwiftHelperError extends Error {
     this.stderr = stderr;
   }
 
+  /** For the log. Without a word of our own, the cause says what happened to the process. */
+  get failureKind(): Exclude<SwiftErrorKind, "unknown"> | undefined {
+    return this.kind === "unknown" ? undefined : this.kind;
+  }
+
   /** Map this error to a structured AppError for cross-process consumption. */
   toAppError(): AppError {
     switch (this.exitCode) {
