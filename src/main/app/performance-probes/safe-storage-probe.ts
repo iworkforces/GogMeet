@@ -1,13 +1,14 @@
 /**
- * Packaged Windows safeStorage probe via real token + offline-cache adapters.
- * Synthetic values only; scan for plaintext marker after round-trips.
+ * Packaged Windows safeStorage probe via real token + offline-cache adapters, one row per store
+ * call. Synthetic values only; scan for plaintext marker after round-trips.
  */
 
-import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { asEventId, asIsoUtc } from "../../../domain/entities/brand.js";
 import type { MeetingEvent } from "../../../domain/entities/meeting-event.js";
+import { getGoogleOAuthClientId } from "../../calendar/auth/google-client-id.js";
 import {
   saveGoogleTokens,
   loadGoogleTokensResult,
@@ -19,97 +20,91 @@ import {
   clearOfflineCache,
 } from "../../calendar/offline-cache.js";
 import { flushPerfTraceToUserData } from "../../utils/performance-trace-file.js";
-import { perfTrace } from "../../utils/performance-trace.js";
+import { perfTrace, type PerfTraceStoragePhase } from "../../utils/performance-trace.js";
 
 const SYNTHETIC_MARKER = "SYN_PLAINTEXT_MARKER_NEVER_PERSIST";
-const SYNTHETIC_CLIENT = "probe-client-id";
 
-function syntheticTokens() {
+function syntheticTokens(cycle: number): Parameters<typeof saveGoogleTokens>[0] {
   return {
-    clientId: SYNTHETIC_CLIENT,
-    accessToken: `access-${SYNTHETIC_MARKER}`,
-    refreshToken: `refresh-${SYNTHETIC_MARKER}`,
+    // The store refuses to load tokens of another client than the one built into the app.
+    clientId: getGoogleOAuthClientId() || "probe-client-id",
+    accessToken: `access-${cycle}-${SYNTHETIC_MARKER}`,
+    refreshToken: `refresh-${cycle}-${SYNTHETIC_MARKER}`,
     expiryMs: Date.now() + 3_600_000,
     email: "probe@local.test",
   };
 }
 
-function syntheticEvents(): MeetingEvent[] {
-  const start = new Date(Date.now() + 60_000).toISOString();
-  const end = new Date(Date.now() + 120_000).toISOString();
-  const id = asEventId("syn-cache-1");
-  const s = asIsoUtc(start);
-  const e = asIsoUtc(end);
-  if (!id.ok || !s.ok || !e.ok) return [];
-  return [
-    {
-      id: id.value,
-      title: `cache-${SYNTHETIC_MARKER}`,
-      startDate: s.value,
-      endDate: e.value,
-      calendarName: "probe",
-      isAllDay: false,
-    },
-  ];
+function syntheticEvent(cycle: number): MeetingEvent {
+  const start = asIsoUtc(new Date(Date.now() + 60_000).toISOString());
+  const end = asIsoUtc(new Date(Date.now() + 120_000).toISOString());
+  const id = asEventId(`syn-cache-${cycle}`);
+  if (!id.ok || !start.ok || !end.ok) throw new Error("synthetic meeting brand failed");
+  return {
+    id: id.value,
+    title: `cache-${SYNTHETIC_MARKER}`,
+    startDate: start.value,
+    endDate: end.value,
+    calendarName: "probe",
+    isAllDay: false,
+  };
 }
 
-function assertNoPlaintextInUserData(userDataPath: string): void {
-  const paths = [
-    join(userDataPath, "calendar-auth", "google.enc"),
-    join(userDataPath, "calendar-cache.enc"),
-  ];
-  for (const p of paths) {
-    if (!existsSync(p)) continue;
-    const buf = readFileSync(p);
-    if (buf.includes(Buffer.from(SYNTHETIC_MARKER))) {
-      throw new Error(`plaintext marker found in ${p}`);
-    }
+function assertNoPlaintext(path: string): void {
+  if (readFileSync(path).includes(SYNTHETIC_MARKER)) {
+    throw new Error(`plaintext marker found in ${path}`);
   }
+}
+
+/** The harness asks for ten samples of each operation. */
+const CYCLES = 10;
+
+/** Records one row for one store call. The caller checks the result, outside of the interval. */
+async function timed<T>(phase: PerfTraceStoragePhase, storeCall: () => Promise<T>): Promise<T> {
+  const startMs = performance.now();
+  const result = await storeCall();
+  const durationMs = performance.now() - startMs;
+  perfTrace({ operation: "safe-storage", phase, outcome: "ok", startMs, durationMs });
+  return result;
 }
 
 /**
- * Ten encrypted adapter round-trips + corrupt-ciphertext preservation check.
+ * Ten rounds of four timed store calls, then the untimed checks: no plaintext on disk, and a
+ * damaged token file keeps its bytes.
  */
 export async function runSafeStorageProbe(userDataPath: string): Promise<void> {
-  const cycles = 10;
-  for (let i = 0; i < cycles; i++) {
-    const t0 = performance.now();
-    await saveGoogleTokens(syntheticTokens());
-    const loaded = await loadGoogleTokensResult();
-    if (loaded.kind !== "ok") {
-      throw new Error(`token load failed: ${loaded.kind}`);
+  for (let cycle = 0; cycle < CYCLES; cycle++) {
+    // Every save gets new values, so one that stored nothing shows in the load after it.
+    const tokens = syntheticTokens(cycle);
+    const event = syntheticEvent(cycle);
+
+    await timed("auth-save", () => saveGoogleTokens(tokens));
+    const loaded = await timed("auth-load", loadGoogleTokensResult);
+    if (loaded.kind !== "ok") throw new Error(`auth-load failed: ${loaded.reason}`);
+    if (loaded.tokens.accessToken !== tokens.accessToken) {
+      throw new Error("auth-load did not return what auth-save was given");
     }
-    const events = syntheticEvents();
-    await saveOfflineCache(events, Date.now());
-    const cache = await loadOfflineCache();
-    if (cache === null) {
-      throw new Error("offline cache load returned null");
+
+    await timed("cache-save", () => saveOfflineCache([event]));
+    const cache = await timed("cache-load", () => loadOfflineCache());
+    if (cache?.events[0]?.id !== event.id) {
+      throw new Error("cache-load did not return what cache-save was given");
     }
-    perfTrace({
-      operation: "safe-storage",
-      outcome: "ok",
-      startMs: t0,
-      durationMs: Math.max(0, performance.now() - t0),
-      count: 1,
-    });
   }
 
-  assertNoPlaintextInUserData(userDataPath);
+  const tokenPath = join(userDataPath, "calendar-auth", "google.enc");
+  assertNoPlaintext(tokenPath);
+  assertNoPlaintext(join(userDataPath, "calendar-cache.enc"));
 
   // Corrupt ciphertext must not be unlinked (preserve bytes).
-  const tokenPath = join(userDataPath, "calendar-auth", "google.enc");
-  if (existsSync(tokenPath)) {
-    const before = readFileSync(tokenPath);
-    writeFileSync(tokenPath, Buffer.concat([before.subarray(0, 8), Buffer.from("CORRUPT")]));
-    const afterCorrupt = readFileSync(tokenPath);
-    const result = await loadGoogleTokensResult();
-    if (result.kind === "ok") {
-      throw new Error("corrupt ciphertext unexpectedly loaded ok");
-    }
-    const after = readFileSync(tokenPath);
-    if (!after.equals(afterCorrupt)) {
-      throw new Error("corrupt ciphertext was mutated on failed load");
-    }
+  const corrupt = Buffer.concat([readFileSync(tokenPath).subarray(0, 8), Buffer.from("CORRUPT")]);
+  writeFileSync(tokenPath, corrupt);
+  const result = await loadGoogleTokensResult();
+  if (result.kind === "ok") {
+    throw new Error("corrupt ciphertext unexpectedly loaded ok");
+  }
+  if (!readFileSync(tokenPath).equals(corrupt)) {
+    throw new Error("corrupt ciphertext was mutated on failed load");
   }
 
   await clearGoogleTokens();
