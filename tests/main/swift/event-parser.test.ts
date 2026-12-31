@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { aggregateParseDiagnostics, parseEvents } from "../../../src/main/swift/event-parser.js";
 import { cleanDescription } from "../../../src/domain/services/clean-description.js";
 import {
@@ -259,6 +259,87 @@ describe("parseEvents — malformed input", () => {
   });
 });
 
+describe("parseEvents — window across midnight", () => {
+  const LINK = "https://meet.google.com/abc-defg-hij";
+
+  /** Local wall-clock time on 27 July 2026 plus `day` days, so every timezone sees the same case. */
+  function local(day: number, hours = 0, minutes = 0, seconds = 0): string {
+    return new Date(2026, 6, 27 + day, hours, minutes, seconds).toISOString();
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 6, 27, 0, 5));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps a meeting that began yesterday and is still running, with its end and link", () => {
+    const line = makeLine(
+      "release-call",
+      "Release call",
+      local(-1, 23, 30),
+      local(0, 0, 30),
+      LINK,
+      "Work",
+      "false",
+    );
+
+    expect(parseEvents(line)).toEqual({
+      events: [
+        {
+          id: "release-call",
+          title: "Release call",
+          startDate: local(-1, 23, 30),
+          endDate: local(0, 0, 30),
+          meetUrl: LINK,
+          calendarName: "Work",
+          isAllDay: false,
+        },
+      ],
+      diagnostics: [],
+    });
+  });
+
+  it.each([
+    ["ended before midnight", local(-1, 22), local(-1, 23)],
+    ["ended exactly at midnight", local(-1, 23), local(0)],
+    ["starts when tomorrow is over", local(2), local(2, 1)],
+  ])("drops an event that %s, without a diagnostic", (_case, start, end) => {
+    const line = makeLine("outside", "Outside", start, end, LINK, "Work", "false");
+
+    expect(parseEvents(line)).toEqual({ events: [], diagnostics: [] });
+  });
+
+  it("keeps an event that starts in the last minute of tomorrow", () => {
+    const line = makeLine("late", "Late", local(1, 23, 59), local(2, 1), LINK, "Work", "false");
+
+    expect(parseEvents(line).events.map((event) => event.id)).toEqual(["late"]);
+  });
+
+  it("keeps an all-day event that spans today and drops one that ended yesterday", () => {
+    // EventKit ends an all-day event one second before the midnight that follows it.
+    const spanning = makeLine(
+      "trip",
+      "Trip",
+      local(-2),
+      local(1, 23, 59, 59),
+      "",
+      "Work",
+      "true",
+    );
+    const over = makeLine("over", "Over", local(-2), local(-1, 23, 59, 59), "", "Work", "true");
+
+    const { events, diagnostics } = parseEvents(`${spanning}\n${over}`);
+
+    expect(events.map(({ id, isAllDay }) => ({ id, isAllDay }))).toEqual([
+      { id: "trip", isAllDay: true },
+    ]);
+    expect(diagnostics).toEqual([]);
+  });
+});
 describe("parseEvents — JSON Lines protocol", () => {
   it("round-trips special characters within string fields", () => {
     const start = isoFromNow(30);
@@ -509,6 +590,30 @@ describe("parseEvents — notes handling", () => {
     expect(events[0]?.description).toBe(
       "Agenda: 1) link 2) review & merge — α/β",
     );
+  });
+
+  it("parses a description that the helper cut inside a long text", () => {
+    // 3,000 UTF-16 units, the helper's limit; the last two are one emoji.
+    const notes = `Agenda: <b>contract</b>\n${"x".repeat(2_974)}\u{1f4dc}`;
+    expect(notes).toHaveLength(3_000);
+
+    const { events, diagnostics } = parseEvents(
+      makeLine(
+        "long-notes",
+        "Long",
+        isoFromNow(20),
+        isoFromNow(60),
+        "https://meet.google.com/long-evt-aaa",
+        "Work",
+        "false",
+        "",
+        notes,
+      ),
+    );
+
+    expect(diagnostics).toEqual([]);
+    expect(events[0]?.description).toBe(`Agenda: contract\n${"x".repeat(2_974)}\u{1f4dc}`);
+    expect(events[0]?.meetUrl).toBe("https://meet.google.com/long-evt-aaa");
   });
 });
 

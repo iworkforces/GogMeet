@@ -69,8 +69,8 @@ export function aggregateParseDiagnostics(
  * malformed line is skipped and recorded as a {@link ParseDiagnostic} entry on
  * the returned result so callers can observe / log them centrally.
  *
- * Out-of-range (not today/tomorrow) and duplicate-by-id lines are filtered
- * silently (these are normal, not errors). */
+ * Events that do not overlap today or tomorrow are dropped silently: the helper's
+ * query also returns meetings that ended exactly at midnight. */
 export function parseEvents(raw: string): ParseResult {
   if (!raw) return { events: [], diagnostics: [] };
 
@@ -126,8 +126,8 @@ export function parseEvents(raw: string): ParseResult {
       continue;
     }
 
-    // Guard: only today + tomorrow (silent filter, not an error)
-    if (timestamps.start < todayMidnight || timestamps.start >= searchEnd) continue;
+    // Overlap, not start: a meeting that began yesterday may still be running.
+    if (timestamps.end <= todayMidnight || timestamps.start >= searchEnd) continue;
 
     // Brand id (must be non-empty after trim)
     const idResult = parseEventIdField(id);
