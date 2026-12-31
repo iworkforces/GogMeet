@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { captureLog } from "../helpers/main-log.js";
 
 const {
   loadGoogleTokens,
@@ -38,6 +39,7 @@ vi.mock("../../src/main/calendar/auth/google-client-id.js", () => ({
 }));
 vi.mock("electron", () => ({
   shell: { openExternal },
+  net: { fetch: (input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init) },
 }));
 
 const useGoogleHttpJsonMock = vi.hoisted(() => ({ enabled: false }));
@@ -65,6 +67,28 @@ const baseTokens = {
 
 type Credential = typeof baseTokens & { scope?: string };
 
+const CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly";
+const EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email";
+
+/** Answer the consent page: call the loopback redirect and keep the page it shows. */
+async function completeConsent(): Promise<{ page: () => Promise<string> }> {
+  const http = await import("node:http");
+  let shown: Promise<string> = Promise.resolve("");
+  openExternal.mockImplementation(async (authUrl: string) => {
+    const url = new URL(authUrl);
+    const target = `${url.searchParams.get("redirect_uri")}?code=auth-code&state=${url.searchParams.get("state")}`;
+    shown = new Promise<string>((resolve, reject) => {
+      http
+        .get(target, (response) => {
+          const chunks: Buffer[] = [];
+          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          response.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        })
+        .on("error", reject);
+    });
+  });
+  return { page: () => shown };
+}
 describe("google-oauth", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   let persistedTokens: Credential | null;
@@ -129,11 +153,11 @@ describe("google-oauth", () => {
     vi.unstubAllGlobals();
   });
 
-  it("returns null when no tokens", async () => {
+  it("reports missing tokens", async () => {
     loadGoogleTokens.mockResolvedValue(null);
     const { ensureFreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
-    expect(await ensureFreshGoogleAccessToken()).toBeNull();
+    expect(await ensureFreshGoogleAccessToken()).toEqual({ kind: "no-tokens" });
   });
 
   it("returns tokens when still fresh", async () => {
@@ -141,7 +165,7 @@ describe("google-oauth", () => {
     const { ensureFreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const t = await ensureFreshGoogleAccessToken();
-    expect(t?.accessToken).toBe("old-access");
+    expect(t).toMatchObject({ accessToken: "old-access" });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -156,26 +180,28 @@ describe("google-oauth", () => {
     const { ensureFreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const t = await ensureFreshGoogleAccessToken();
-    expect(t?.accessToken).toBe("new-access");
+    expect(t).toMatchObject({ accessToken: "new-access" });
     expect(saveGoogleTokensIfCurrent).toHaveBeenCalled();
   });
 
   it("clears tokens only on definitive invalid_grant", async () => {
     loadGoogleTokens.mockResolvedValue({ ...baseTokens, expiryMs: Date.now() + 5_000 });
-    fetchMock.mockResolvedValue(
-      new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
+    fetchMock.mockImplementation(
+      async () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }),
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const { ensureFreshGoogleAccessToken, refreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     // loadGoogleTokensResult is used now — mock loadGoogleTokens still used via loadGoogleTokensResult
     // which calls real store... we mock the store module. Need loadGoogleTokensResult mock.
-    expect(await ensureFreshGoogleAccessToken()).toBeNull();
+    expect(await ensureFreshGoogleAccessToken()).toEqual({ kind: "invalidated" });
     const typed = await refreshGoogleAccessToken("if-needed");
     // After clear, subsequent may be no-tokens; first call should have cleared
     expect(clearGoogleTokensIfCurrent).toHaveBeenCalled();
     void typed;
-    warn.mockRestore();
+    expect(lines).toEqual([
+      "[warn] (calendar) token-refresh-failed reason=invalid-grant status=400 error=GoogleHttpError message=[redacted]",
+    ]);
   });
 
   it("preserves tokens on transient refresh failure (timeout/network)", async () => {
@@ -189,13 +215,21 @@ describe("google-oauth", () => {
     // Force transport timeout via hang + abort from google-http deadline is heavy;
     // simulate network failure from fetch reject.
     fetchMock.mockRejectedValueOnce(new Error("ECONNRESET"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const { refreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const result = await refreshGoogleAccessToken("if-needed");
     expect(result.kind).toBe("transient");
     expect(clearGoogleTokens).not.toHaveBeenCalled();
-    warn.mockRestore();
+    expect(lines).toEqual([
+      "[warn] (calendar) token-refresh-failed reason=network error=GoogleHttpError message=[redacted]",
+    ]);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ access_token: "new-access", expires_in: 3600 })),
+    );
+    expect((await refreshGoogleAccessToken("if-needed")).kind).toBe("ok");
+    expect(lines[1]).toContain("(calendar) token-refresh-failure-ended reason=network failures=1");
   });
 
   it("force refresh performs network call even when access token is unexpired", async () => {
@@ -210,7 +244,7 @@ describe("google-oauth", () => {
       await import("../../src/main/calendar/auth/google-oauth.js");
     // if-needed must NOT refresh
     const cached = await ensureFreshGoogleAccessToken("if-needed");
-    expect(cached?.accessToken).toBe("old-access");
+    expect(cached).toMatchObject({ accessToken: "old-access" });
     expect(fetchMock).not.toHaveBeenCalled();
 
     const forced = await refreshGoogleAccessToken("force");
@@ -229,10 +263,10 @@ describe("google-oauth", () => {
 
   it("runGooglePkceLogin returns denied when not configured", async () => {
     isGoogleOAuthConfigured.mockReturnValue(false);
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
     const { runGooglePkceLogin } = await import("../../src/main/calendar/auth/google-oauth.js");
     expect(await runGooglePkceLogin()).toBe("denied");
-    err.mockRestore();
+    expect(lines).toEqual(["[error] (calendar) sign-in-failed reason=client-id-missing"]);
   });
 
   it("completes PKCE flow with successful callback", { timeout: 10_000 }, async () => {
@@ -249,7 +283,7 @@ describe("google-oauth", () => {
             access_token: "access",
             refresh_token: "refresh",
             expires_in: 3600,
-            scope: "openid email",
+            scope: `openid ${EMAIL_SCOPE} ${CALENDAR_SCOPE}`,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -288,6 +322,122 @@ describe("google-oauth", () => {
     expect(saved.email).toBe("user@example.com");
   });
 
+  it.each([
+    { name: "only the other scopes", scope: "openid email" },
+    { name: "a similar scope", scope: "openid https://www.googleapis.com/auth/calendar.events.readonly" },
+    { name: "a longer scope with the same start", scope: `${CALENDAR_SCOPE}.extra openid` },
+  ])("stores nothing and denies a sign-in granted $name", { timeout: 10_000 }, async ({ scope }) => {
+    useGoogleHttpJsonMock.enabled = true;
+    googleHttpJsonMock.mockResolvedValue({ access_token: "access", refresh_token: "refresh", scope });
+    fetchMock.mockResolvedValue(new Response("{}", { status: 200 }));
+    loadGoogleTokens.mockResolvedValue(null);
+    const consent = await completeConsent();
+    const lines = captureLog();
+    const { runGooglePkceLogin, refreshGoogleAccessToken, abortGoogleTokenRefreshLifecycle } =
+      await import("../../src/main/calendar/auth/google-oauth.js");
+
+    expect(await runGooglePkceLogin()).toBe("denied");
+
+    expect(saveGoogleTokens).not.toHaveBeenCalled();
+    expect(await consent.page()).toContain("calendar permission");
+    expect(lines).toEqual(["[error] (calendar) sign-in-failed reason=missing-scope"]);
+    // The next poll still knows why there is no account, until the user disconnects.
+    expect(await refreshGoogleAccessToken()).toEqual({ kind: "missing-scope" });
+    abortGoogleTokenRefreshLifecycle();
+    expect(await refreshGoogleAccessToken()).toEqual({ kind: "no-tokens" });
+  });
+
+  it("accepts a reordered scope list after a denied attempt", { timeout: 10_000 }, async () => {
+    useGoogleHttpJsonMock.enabled = true;
+    const scope = `openid ${CALENDAR_SCOPE} ${EMAIL_SCOPE}`;
+    googleHttpJsonMock
+      .mockResolvedValueOnce({ access_token: "a", refresh_token: "r", scope: "openid" })
+      .mockResolvedValueOnce({ access_token: "access", refresh_token: "refresh", scope });
+    fetchMock.mockImplementation(async () => new Response("{}", { status: 200 }));
+    loadGoogleTokens.mockImplementation(async () => persistedTokens);
+    await completeConsent();
+    const { runGooglePkceLogin, refreshGoogleAccessToken } =
+      await import("../../src/main/calendar/auth/google-oauth.js");
+
+    expect(await runGooglePkceLogin()).toBe("denied");
+    expect(await runGooglePkceLogin()).toBe("granted");
+
+    expect(persistedTokens?.scope).toBe(scope);
+    expect(await refreshGoogleAccessToken()).toMatchObject({ kind: "ok" });
+    persistedTokens = null;
+    expect(await refreshGoogleAccessToken()).toEqual({ kind: "no-tokens" });
+  });
+
+  it.each(["if-needed", "force"] as const)(
+    "asks to reconnect without a request when the stored scopes lack the calendar (%s)",
+    async (mode) => {
+      loadGoogleTokens.mockResolvedValue({ ...baseTokens, scope: "openid email", expiryMs: 0 });
+      const { refreshGoogleAccessToken } =
+        await import("../../src/main/calendar/auth/google-oauth.js");
+
+      expect(await refreshGoogleAccessToken(mode)).toEqual({ kind: "missing-scope" });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(clearGoogleTokens).not.toHaveBeenCalled();
+      expect(clearGoogleTokensIfCurrent).not.toHaveBeenCalled();
+      expect(saveGoogleTokensIfCurrent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the stored scopes when a refresh response has none", async () => {
+    const stored = { ...baseTokens, scope: `${CALENDAR_SCOPE} openid`, expiryMs: 0 };
+    loadGoogleTokens.mockResolvedValue(stored);
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ access_token: "next" })));
+    const { refreshGoogleAccessToken } =
+      await import("../../src/main/calendar/auth/google-oauth.js");
+
+    expect(await refreshGoogleAccessToken()).toMatchObject({
+      kind: "ok",
+      tokens: { accessToken: "next", scope: stored.scope },
+    });
+  });
+
+  it("treats a refresh that returns fewer scopes as a missing permission", async () => {
+    persistedTokens = { ...baseTokens, scope: `${CALENDAR_SCOPE} openid`, expiryMs: 0 };
+    loadGoogleTokens.mockImplementation(async () => persistedTokens);
+    fetchMock.mockImplementation(
+      async () => new Response(JSON.stringify({ access_token: "next", scope: "openid" })),
+    );
+    const { refreshGoogleAccessToken } =
+      await import("../../src/main/calendar/auth/google-oauth.js");
+
+    expect(await refreshGoogleAccessToken()).toEqual({ kind: "missing-scope" });
+    // The file stays, so the next poll gets the same answer without another request.
+    expect(persistedTokens).toMatchObject({ accessToken: "next", scope: "openid" });
+    expect(await refreshGoogleAccessToken()).toEqual({ kind: "missing-scope" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { reason: "decrypt", expected: { kind: "unusable" } },
+    { reason: "malformed", expected: { kind: "unusable" } },
+    { reason: "schema-mismatch", expected: { kind: "unusable" } },
+    { reason: "client-mismatch", expected: { kind: "unusable" } },
+    { reason: "read", expected: { kind: "transient", reason: "storage" } },
+    { reason: "secure-storage-unavailable", expected: { kind: "transient", reason: "storage" } },
+  ])("reports stored credentials that fail with $reason as $expected.kind", async (row) => {
+    loadGoogleTokensResult.mockResolvedValue({
+      kind: "err",
+      reason: row.reason,
+      preservedCiphertext: true,
+    });
+    const { refreshGoogleAccessToken, ensureFreshGoogleAccessToken } =
+      await import("../../src/main/calendar/auth/google-oauth.js");
+
+    expect(await refreshGoogleAccessToken("if-needed")).toEqual(row.expected);
+    expect(await refreshGoogleAccessToken("force")).toEqual(row.expected);
+    expect(await ensureFreshGoogleAccessToken()).toEqual(row.expected);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(saveGoogleTokens).not.toHaveBeenCalled();
+    expect(clearGoogleTokens).not.toHaveBeenCalled();
+    expect(clearGoogleTokensIfCurrent).not.toHaveBeenCalled();
+  });
   it.each(["disconnect", "timeout"] as const)(
     "does not grant or persist a deferred PKCE exchange after %s",
     { timeout: 10_000 },
@@ -432,8 +582,7 @@ describe("google-oauth", () => {
     const { ensureFreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const t = await ensureFreshGoogleAccessToken();
-    expect(t?.accessToken).toBe("only-access");
-    expect(t?.refreshToken).toBe("refresh");
+    expect(t).toMatchObject({ accessToken: "only-access", refreshToken: "refresh" });
   });
 
   it("refresh fails closed on empty client id without clearing tokens", async () => {
@@ -455,13 +604,11 @@ describe("google-oauth", () => {
       }),
     );
     saveGoogleTokensIfCurrent.mockRejectedValueOnce(new Error("disk full"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { refreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const result = await refreshGoogleAccessToken("if-needed");
     expect(result).toEqual({ kind: "transient", reason: "storage" });
     expect(clearGoogleTokens).not.toHaveBeenCalled();
-    warn.mockRestore();
   });
 
   it("force during if-needed cache-hit enqueues a real forced refresh", async () => {
@@ -502,10 +649,12 @@ describe("google-oauth", () => {
           .on("error", reject);
       });
     });
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
     const { runGooglePkceLogin } = await import("../../src/main/calendar/auth/google-oauth.js");
     expect(await runGooglePkceLogin()).toBe("denied");
-    err.mockRestore();
+    expect(lines).toEqual([
+      "[error] (calendar) sign-in-failed part=token-exchange reason=protocol status=400 error=Error message=[redacted]",
+    ]);
   });
 
   it("exposes in-flight flag and lifecycle abort without throwing", async () => {
@@ -689,13 +838,15 @@ describe("google-oauth", () => {
           headers: { "Content-Type": "application/json" },
         }),
       );
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lines = captureLog();
       const { refreshGoogleAccessToken } =
         await import("../../src/main/calendar/auth/google-oauth.js");
       const result = await refreshGoogleAccessToken("if-needed");
       expect(result).toEqual({ kind: "transient", reason });
       expect(clearGoogleTokens).not.toHaveBeenCalled();
-      warn.mockRestore();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("(calendar) token-refresh-failed reason=");
+      expect(lines[0]).toContain(` status=${status} error=GoogleHttpError `);
     },
   );
 
@@ -707,13 +858,11 @@ describe("google-oauth", () => {
         headers: { "Content-Type": "application/json" },
       }),
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { refreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const result = await refreshGoogleAccessToken("if-needed");
     expect(result.kind).toBe("invalidated");
     expect(clearGoogleTokensIfCurrent).toHaveBeenCalled();
-    warn.mockRestore();
   });
 
   it("returns protocol transient when access_token missing from refresh response", async () => {
@@ -724,10 +873,12 @@ describe("google-oauth", () => {
         headers: { "Content-Type": "application/json" },
       }),
     );
+    const lines = captureLog();
     const { refreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const result = await refreshGoogleAccessToken("if-needed");
     expect(result).toEqual({ kind: "transient", reason: "protocol" });
+    expect(lines).toEqual(["[warn] (calendar) token-refresh-failed reason=protocol"]);
     expect(clearGoogleTokens).not.toHaveBeenCalled();
   });
 
@@ -780,7 +931,6 @@ describe("google-oauth", () => {
         name: "TimeoutError",
       }),
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { refreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const result = await refreshGoogleAccessToken("if-needed");
@@ -789,7 +939,6 @@ describe("google-oauth", () => {
       expect(["timeout", "abort", "network"]).toContain(result.reason);
     }
     expect(clearGoogleTokens).not.toHaveBeenCalled();
-    warn.mockRestore();
   });
 
   it("returns denied when token exchange omits refresh_token", { timeout: 10_000 }, async () => {
@@ -822,10 +971,12 @@ describe("google-oauth", () => {
           .on("error", reject);
       });
     });
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
     const { runGooglePkceLogin } = await import("../../src/main/calendar/auth/google-oauth.js");
     expect(await runGooglePkceLogin()).toBe("denied");
-    err.mockRestore();
+    expect(lines).toEqual([
+      "[error] (calendar) sign-in-failed part=token-exchange error=Error message=[redacted]",
+    ]);
   });
 
   it("returns denied when callback path is not root", { timeout: 10_000 }, async () => {
@@ -867,13 +1018,15 @@ describe("google-oauth", () => {
       loadGoogleTokens.mockResolvedValue({ ...baseTokens, expiryMs: Date.now() + 5_000 });
       const { GoogleHttpError } = await import("../../src/main/calendar/google-http.js");
       googleHttpJsonMock.mockRejectedValue(new GoogleHttpError(errorClass, `sim ${errorClass}`));
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lines = captureLog();
       const { refreshGoogleAccessToken } =
         await import("../../src/main/calendar/auth/google-oauth.js");
       const result = await refreshGoogleAccessToken("if-needed");
       expect(result).toEqual({ kind: "transient", reason });
       expect(clearGoogleTokens).not.toHaveBeenCalled();
-      warn.mockRestore();
+      expect(lines).toEqual([
+        `[warn] (calendar) token-refresh-failed reason=${errorClass} error=GoogleHttpError message=[redacted]`,
+      ]);
     },
   );
 
@@ -881,12 +1034,14 @@ describe("google-oauth", () => {
     useGoogleHttpJsonMock.enabled = true;
     loadGoogleTokens.mockResolvedValue({ ...baseTokens, expiryMs: Date.now() + 5_000 });
     googleHttpJsonMock.mockRejectedValue(new Error("weird"));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const { refreshGoogleAccessToken } =
       await import("../../src/main/calendar/auth/google-oauth.js");
     const result = await refreshGoogleAccessToken("if-needed");
     expect(result).toEqual({ kind: "transient", reason: "network" });
-    warn.mockRestore();
+    expect(lines).toEqual([
+      "[warn] (calendar) token-refresh-failed error=Error message=[redacted]",
+    ]);
   });
 
   it("force joins existing forceFollowUp promise", async () => {

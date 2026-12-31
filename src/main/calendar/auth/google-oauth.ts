@@ -22,18 +22,24 @@ import {
   googleHttpRequest,
   parseGoogleApiErrorCode,
 } from "../google-http.js";
+import { calendarLog } from "../../utils/log.js";
 
-const SCOPES = ["https://www.googleapis.com/auth/calendar.readonly", "openid", "email"] as const;
+const CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly";
+const SCOPES = [CALENDAR_SCOPE, "openid", "email"] as const;
 
 const OAUTH_TIMEOUT_MS = 5 * 60 * 1000;
 const PROACTIVE_REFRESH_MS = 60_000;
 
 export type GoogleRefreshMode = "if-needed" | "force";
 
-export type GoogleTokenRefreshResult =
-  | { kind: "ok"; tokens: GoogleTokenFileV1; didRefresh: boolean }
+/** Why there is no usable access token. Only `transient` is worth trying again unasked. */
+export type GoogleTokenFailure =
   | { kind: "no-tokens" }
   | { kind: "invalidated" }
+  /** The user signed in without ticking the calendar permission. */
+  | { kind: "missing-scope" }
+  /** Stored credentials that cannot be decrypted or belong to another client. */
+  | { kind: "unusable" }
   | {
       kind: "transient";
       reason:
@@ -47,6 +53,9 @@ export type GoogleTokenRefreshResult =
         | "configuration";
     };
 
+export type GoogleTokenRefreshResult =
+  { kind: "ok"; tokens: GoogleTokenFileV1; didRefresh: boolean } | GoogleTokenFailure;
+
 /** In-flight actual network refresh (never a pure cache hit). */
 let refreshInFlight: Promise<GoogleTokenRefreshResult> | null = null;
 /** Single forced follow-up when force joined an if-needed that did not refresh. */
@@ -54,11 +63,43 @@ let forceFollowUp: Promise<GoogleTokenRefreshResult> | null = null;
 /** Lifecycle-level abort for shared OAuth transport (shutdown). */
 let lifecycleAbort: AbortController = new AbortController();
 let oauthInFlight: Promise<"granted" | "denied" | "not-determined"> | null = null;
+/** The last sign-in was refused for lack of calendar access, so nothing was stored. */
+let signInLackedScope = false;
 
 /** Abort any in-flight shared token refresh (app shutdown). New calls get a fresh controller. */
 export function abortGoogleTokenRefreshLifecycle(): void {
   lifecycleAbort.abort();
   lifecycleAbort = new AbortController();
+  signInLackedScope = false;
+}
+
+/**
+ * Whether Google granted calendar access; people can untick it on the consent page.
+ * Tokens stored without a scope list predate the check and get the benefit of the doubt.
+ */
+export function hasCalendarScope(tokens: Pick<GoogleTokenFileV1, "scope">): boolean {
+  return tokens.scope === undefined || tokens.scope.split(" ").includes(CALENDAR_SCOPE);
+}
+
+/** Stored tokens, or why they cannot be used. Never changes the file. */
+async function loadUsableTokens(): Promise<
+  { kind: "ok"; tokens: GoogleTokenFileV1 } | GoogleTokenFailure
+> {
+  const loaded = await loadGoogleTokensResult();
+  if (loaded.kind === "ok") {
+    return hasCalendarScope(loaded.tokens) ? loaded : { kind: "missing-scope" };
+  }
+  switch (loaded.reason) {
+    case "missing":
+      return { kind: signInLackedScope ? "missing-scope" : "no-tokens" };
+    case "decrypt":
+    case "malformed":
+    case "schema-mismatch":
+    case "client-mismatch":
+      return { kind: "unusable" };
+    default:
+      return { kind: "transient", reason: "storage" };
+  }
 }
 
 function base64Url(buf: Buffer): string {
@@ -214,25 +255,24 @@ async function performNetworkRefresh(
     if (signal.aborted) return { kind: "transient", reason: "abort" };
     if (err instanceof GoogleHttpError) {
       const mapped = mapHttpErrorToRefreshResult(err);
-      if (mapped.kind === "invalidated") {
+      const invalidated = mapped.kind === "invalidated";
+      calendarLog.failing("token-refresh", {
+        reason: invalidated ? "invalid-grant" : undefined,
+        error: err,
+      });
+      if (invalidated) {
         try {
           const cleared = await clearGoogleTokensIfCurrent(tokens, () => !signal.aborted);
           if (signal.aborted) return { kind: "transient", reason: "abort" };
           if (!cleared) return { kind: "transient", reason: "storage" };
-          console.warn("[calendar:auth] Refresh invalidated grant; clearing tokens");
-        } catch (storageError) {
-          console.warn(
-            "[calendar:auth] Refresh invalidated grant but clearing failed:",
-            storageError,
-          );
+        } catch {
+          // The store has logged why the file is still there.
           return { kind: "transient", reason: "storage" };
         }
-      } else {
-        console.warn("[calendar:auth] Refresh failed (credentials preserved):", err.errorClass);
       }
       return mapped;
     }
-    console.warn("[calendar:auth] Refresh failed (credentials preserved):", err);
+    calendarLog.failing("token-refresh", { error: err });
     return { kind: "transient", reason: "network" };
   }
 
@@ -241,8 +281,10 @@ async function performNetworkRefresh(
   const accessToken = json["access_token"];
   const expiresIn = json["expires_in"];
   if (typeof accessToken !== "string") {
+    calendarLog.failing("token-refresh", { reason: "protocol" });
     return { kind: "transient", reason: "protocol" };
   }
+  calendarLog.working("token-refresh");
 
   const next: GoogleTokenFileV1 = {
     ...tokens,
@@ -252,22 +294,22 @@ async function performNetworkRefresh(
     // Google may omit refresh_token on refresh — keep existing
     refreshToken:
       typeof json["refresh_token"] === "string" ? json["refresh_token"] : tokens.refreshToken,
+    // Likewise scope, which is optional in a refresh response
+    ...(typeof json["scope"] === "string" ? { scope: json["scope"] } : {}),
   };
 
   try {
     const saved = await saveGoogleTokensIfCurrent(tokens, next, () => !signal.aborted);
     if (signal.aborted) return { kind: "transient", reason: "abort" };
     if (!saved) return { kind: "transient", reason: "storage" };
-  } catch (err) {
-    console.warn(
-      "[calendar:auth] Refresh succeeded but persistence failed; discarding unpersisted token:",
-      err,
-    );
-    // Prior ciphertext left untouched by failed write.
+  } catch {
+    // The store has logged it and left the prior ciphertext untouched. A token that is not
+    // stored is not used either.
     return { kind: "transient", reason: "storage" };
   }
 
   if (signal.aborted) return { kind: "transient", reason: "abort" };
+  if (!hasCalendarScope(next)) return { kind: "missing-scope" };
 
   return { kind: "ok", tokens: next, didRefresh: true };
 }
@@ -300,13 +342,9 @@ async function runForceFollowUp(): Promise<GoogleTokenRefreshResult> {
       }
     }
     if (signal.aborted) return { kind: "transient", reason: "abort" };
-    const loaded = await loadGoogleTokensResult();
+    const loaded = await loadUsableTokens();
     if (signal.aborted) return { kind: "transient", reason: "abort" };
-    if (loaded.kind !== "ok") {
-      return loaded.reason === "missing"
-        ? { kind: "no-tokens" }
-        : { kind: "transient", reason: "storage" };
-    }
+    if (loaded.kind !== "ok") return loaded;
     return startRefreshFlight(loaded.tokens);
   })().finally(() => {
     forceFollowUp = null;
@@ -382,22 +420,16 @@ export async function refreshGoogleAccessToken(
       return awaitSharedWithCallerAbort(forceFollowUp, callerSignal);
     }
 
-    const loaded = await loadGoogleTokensResult();
+    const loaded = await loadUsableTokens();
     if (requestLifecycle.aborted) return { kind: "transient", reason: "abort" };
-    if (loaded.kind !== "ok") {
-      if (loaded.reason === "missing") return { kind: "no-tokens" };
-      return { kind: "transient", reason: "storage" };
-    }
+    if (loaded.kind !== "ok") return loaded;
     return awaitSharedWithCallerAbort(startRefreshFlight(loaded.tokens), callerSignal);
   }
 
   // if-needed
-  const loaded = await loadGoogleTokensResult();
+  const loaded = await loadUsableTokens();
   if (requestLifecycle.aborted) return { kind: "transient", reason: "abort" };
-  if (loaded.kind !== "ok") {
-    if (loaded.reason === "missing") return { kind: "no-tokens" };
-    return { kind: "transient", reason: "storage" };
-  }
+  if (loaded.kind !== "ok") return loaded;
 
   if (loaded.tokens.expiryMs - Date.now() > PROACTIVE_REFRESH_MS) {
     // Cache hit — no network. Concurrent force callers must not treat this as a refresh.
@@ -412,16 +444,16 @@ export async function refreshGoogleAccessToken(
 }
 
 /**
- * Convenience wrapper: returns usable tokens or null.
+ * Convenience wrapper: returns usable tokens, or the typed failure (`"kind" in result`).
  * Does not clear credentials on transient failures.
  * @param mode if-needed (default) or force
  */
 export async function ensureFreshGoogleAccessToken(
   mode: GoogleRefreshMode = "if-needed",
   callerSignal?: AbortSignal,
-): Promise<GoogleTokenFileV1 | null> {
+): Promise<GoogleTokenFileV1 | GoogleTokenFailure> {
   const result = await refreshGoogleAccessToken(mode, callerSignal);
-  return result.kind === "ok" ? result.tokens : null;
+  return result.kind === "ok" ? result.tokens : result;
 }
 
 /**
@@ -434,7 +466,7 @@ export async function runGooglePkceLogin(): Promise<"granted" | "denied" | "not-
   const signal = lifecycleAbort.signal;
   oauthInFlight = (async () => {
     if (!isGoogleOAuthConfigured()) {
-      console.error("[calendar:auth] GOOGLE_OAUTH_CLIENT_ID is not set");
+      calendarLog.error("sign-in-failed", { reason: "client-id-missing" });
       return "denied";
     }
 
@@ -467,7 +499,7 @@ export async function runGooglePkceLogin(): Promise<"granted" | "denied" | "not-
       };
 
       const timer = setTimeout(() => {
-        console.warn("[calendar:auth] OAuth timed out");
+        calendarLog.warn("sign-in-failed", { reason: "timeout" });
         finish("not-determined");
       }, OAUTH_TIMEOUT_MS);
       const onAbort = (): void => finish("not-determined");
@@ -526,8 +558,23 @@ export async function runGooglePkceLogin(): Promise<"granted" | "denied" | "not-
                 clientId,
               });
               if (!isLive()) return;
+              signInLackedScope = !hasCalendarScope(tokens);
+              if (signInLackedScope) {
+                calendarLog.error("sign-in-failed", { reason: "missing-scope" });
+                activeResponse = null;
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+                res.end(
+                  htmlPage(
+                    "Calendar access is missing",
+                    "Return to GogMeet, connect again and tick the calendar permission.",
+                  ),
+                );
+                finish("denied");
+                return;
+              }
               await saveGoogleTokens(tokens, isLive);
               if (!isLive()) return;
+              calendarLog.working("token-refresh");
               activeResponse = null;
               res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
               res.end(
@@ -539,7 +586,7 @@ export async function runGooglePkceLogin(): Promise<"granted" | "denied" | "not-
               finish("granted");
             } catch (exchangeErr) {
               if (!isLive()) return;
-              console.error("[calendar:auth] Token exchange failed:", exchangeErr);
+              calendarLog.error("sign-in-failed", { part: "token-exchange", error: exchangeErr });
               activeResponse = null;
               res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
               res.end(
@@ -551,7 +598,7 @@ export async function runGooglePkceLogin(): Promise<"granted" | "denied" | "not-
               finish("denied");
             }
           } catch (handlerErr) {
-            console.error("[calendar:auth] Callback handler error:", handlerErr);
+            calendarLog.error("sign-in-failed", { part: "callback", error: handlerErr });
             try {
               res.writeHead(500);
               res.end("Error");
@@ -583,13 +630,13 @@ export async function runGooglePkceLogin(): Promise<"granted" | "denied" | "not-
         authUrl.searchParams.set("state", state);
 
         void shell.openExternal(authUrl.toString()).catch((openErr: unknown) => {
-          console.error("[calendar:auth] Failed to open browser:", openErr);
+          calendarLog.error("sign-in-failed", { part: "browser", error: openErr });
           finish("denied");
         });
       });
 
       server.on("error", (listenErr) => {
-        console.error("[calendar:auth] Loopback server error:", listenErr);
+        calendarLog.error("sign-in-failed", { part: "loopback", error: listenErr });
         finish("denied");
       });
     });
