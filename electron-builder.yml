@@ -48,6 +48,8 @@ mac:
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.inherit.plist
+  # Signs as electron-builder does, and gives the calendar helper its own entitlements.
+  sign: build/sign.cjs
   extendInfo:
     LSUIElement: true
     NSCalendarsFullAccessUsageDescription: GogMeet needs calendar access to find your Google Meet events.
