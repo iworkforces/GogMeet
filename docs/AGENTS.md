@@ -8,8 +8,8 @@ Status, decisions, and plans. Architecture rules live in the nested `AGENTS.md` 
 |----------|------|
 | Shipped vs open | `STATUS.md` |
 | Permanent don'ts | `security/permanent-guardrails.md` (`bun run guardrails`) |
-| Decisions | `adr/0001-clean-architecture-multi-wave.md`, `adr/0002-google-incremental-sync.md` |
-| Active plans | `plans/calendar-partial-refresh-diagnostics.md`, `plans/gogmeet-performance-stability-hardening.md` |
+| Decisions | `adr/0001-clean-architecture-multi-wave.md`, `adr/0002-google-incremental-sync.md`, `adr/0003-bounded-google-seed.md` |
+| Active plans | `plans/calendar-partial-refresh-diagnostics.md`, `plans/gogmeet-performance-stability-hardening.md`, `plans/async-safe-storage.md`, `plans/startup-order.md`, `plans/prebuilt-swift-helper.md` |
 | Measurement lab | `performance/measurement-lab.md` |
 | Deferred packaging notes | `performance/packaging-startup-notes.md` |
 
