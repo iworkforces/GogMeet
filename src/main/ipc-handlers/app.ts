@@ -3,6 +3,7 @@ import { asEventId, asMeetUrl } from "../../domain/entities/brand.js";
 import { IPC_CHANNELS, type IpcRequest, type IpcResponse } from "../../shared/ipc-channels.js";
 import { err } from "../../domain/entities/result.js";
 import type { AppGraph } from "../composition/app-graph.js";
+import { ipcLog } from "../utils/log.js";
 import { typedHandle, validateSender } from "./shared.js";
 import {
   captureAlertPresentation,
@@ -57,9 +58,15 @@ export function registerAppHandlers(graph: AppGraph): void {
         alertSender && metadata
           ? captureAlertPresentation(event.sender, { id: branded.value, epoch: metadata.epoch })
           : null;
-      const result = await graph.join.byId(branded.value);
-      if (result.ok && origin) authorizeAlertJoinCompletion(origin);
-      return result;
+      try {
+        const result = await graph.join.byId(branded.value);
+        if (result.ok && origin) authorizeAlertJoinCompletion(origin);
+        return result;
+      } catch (e) {
+        ipcLog.error("join-failed", { error: e });
+        // The exception may quote a request URL, so the page gets a fixed text.
+        return err("Could not open the meeting");
+      }
     },
   );
 
@@ -70,7 +77,7 @@ export function registerAppHandlers(graph: AppGraph): void {
       try {
         return app.getVersion();
       } catch (e) {
-        console.error("[ipc] APP_GET_VERSION error:", e);
+        ipcLog.error("version-failed", { error: e });
         return "";
       }
     },

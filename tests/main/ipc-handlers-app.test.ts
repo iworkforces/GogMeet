@@ -3,7 +3,10 @@ import { registerAppHandlers } from "../../src/main/ipc-handlers/app.js";
 import { registerAlertHandlers } from "../../src/main/ipc-handlers/alert.js";
 import { ipcMain, app, BrowserWindow } from "electron";
 import { showAlert, destroyAlertWindow } from "../../src/main/windows/alert-window.js";
+import { createJoinMeeting } from "../../src/main/application/use-cases/join-meeting.js";
+import { CalendarRefreshCancelledError } from "../../src/main/calendar/refresh-coordinator.js";
 import { createMockEvent } from "../helpers/test-utils.js";
+import { captureLog } from "../helpers/main-log.js";
 import { authorizedInvokeEvent, authorizedOnEvent } from "../helpers/ipc-sender.js";
 import { testAppGraph } from "../helpers/app-graph.js";
 
@@ -82,6 +85,8 @@ describe("registerAppHandlers", () => {
       setAlwaysOnTop: vi.fn(),
       setVisibleOnAllWorkspaces: vi.fn(),
       setSize: vi.fn(),
+      setContentSize: vi.fn(),
+      removeMenu: vi.fn(),
       once: vi.fn(),
       on: vi.fn(),
     }.As<BrowserWindow>();
@@ -351,6 +356,47 @@ describe("registerAppHandlers", () => {
       finishAlert();
       expect(win.hide).not.toHaveBeenCalled();
       expect(onDismiss).not.toHaveBeenCalled();
+    });
+
+    it("turns an exception into an error result that leaves the alert open", async () => {
+      showAlert(createMockEvent({ id: "evt-1" }), onDismiss, undefined, () => true);
+      const lines = captureLog();
+      mockJoinMeetingById.mockRejectedValueOnce(
+        new Error("GET https://www.googleapis.com/calendar?access_token=ya29.secret failed"),
+      );
+      registerAppHandlers(appGraphForTest());
+      registerAlertHandlers(appGraphForTest());
+
+      expect(await getRegisteredHandler("app:join-meeting")(alertEvent(), alertRequest())).toEqual({
+        ok: false,
+        error: "Could not open the meeting",
+      });
+      finishAlert();
+      expect(win.hide).not.toHaveBeenCalled();
+      expect(onDismiss).not.toHaveBeenCalled();
+      expect(lines).toEqual(["[error] (ipc) join-failed error=Error message=[redacted]"]);
+    });
+
+    it("reports a cancelled calendar fetch and leaves the auto-open armed", async () => {
+      const lines = captureLog();
+      const join = createJoinMeeting({
+        getLastKnownEvents: () => null,
+        fetchCalendarEvents: async () => {
+          throw new CalendarRefreshCancelledError();
+        },
+        opener: { open: mockOpenMeetingUrl },
+        cancelPendingBrowserOpen: cancel,
+      });
+      registerAppHandlers(testAppGraph({ join: { byId: join.execute } }));
+
+      expect(
+        await getRegisteredHandler("app:join-meeting")(authorizedEvent, { id: "evt-1" }),
+      ).toMatchObject({ ok: false });
+      expect(mockOpenMeetingUrl).not.toHaveBeenCalled();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(lines).toEqual([
+        "[error] (ipc) join-failed error=CalendarRefreshCancelledError message=[redacted]",
+      ]);
     });
 
     it("rejects metadata from a different live owning window", async () => {
