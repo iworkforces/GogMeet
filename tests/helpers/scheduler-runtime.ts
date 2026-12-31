@@ -13,7 +13,9 @@ import { createMockSettings, okCalendarResult } from "./test-utils.js";
 export interface SchedulerTestContext {
   readonly runtime: SchedulerRuntime;
   readonly dependencies: SchedulerDependencies;
-  readonly refresh: ReturnType<typeof vi.fn<() => Promise<CalendarPublication>>>;
+  readonly refresh: ReturnType<
+    typeof vi.fn<SchedulerDependencies["calendar"]["refreshCalendarPublication"]>
+  >;
   readonly cancelRefresh: ReturnType<typeof vi.fn<() => void>>;
   readonly getLastPublication: ReturnType<typeof vi.fn<() => CalendarPublication | null>>;
   readonly reportError: ReturnType<
@@ -30,7 +32,9 @@ export function schedulerTestContext(
   settings: AppSettings | (() => AppSettings) = createMockSettings(),
   publication: CalendarPublication = calendarPublication(),
 ): SchedulerTestContext {
-  const refresh = vi.fn<() => Promise<CalendarPublication>>().mockResolvedValue(publication);
+  const refresh = vi
+    .fn<SchedulerDependencies["calendar"]["refreshCalendarPublication"]>()
+    .mockResolvedValue(publication);
   const cancelRefresh = vi.fn<() => void>();
   const getLastPublication = vi.fn<() => CalendarPublication | null>().mockReturnValue(publication);
   const reportError = vi.fn<SchedulerDependencies["calendar"]["reportCalendarPollError"]>();
