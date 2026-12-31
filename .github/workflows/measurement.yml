@@ -2,13 +2,16 @@ name: Measurement lab
 
 # Evidence collection for stability/measurement plan.
 # Does not ship product optimizations. Synthetic jobs always run.
-# Native packaged probe jobs are non-PR, host-matching only; blocked when package missing.
+# Native packaged probe jobs are non-PR, host-matching only; a failed probe fails the job.
 
 on:
   workflow_dispatch:
   schedule:
     # Weekly Monday 06:00 UTC
     - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
 
 concurrency:
   group: measurement-${{ github.ref }}
@@ -46,15 +49,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Unit tests for measurement scripts
-        run: |
-          bunx vitest run -c vitest.workspace.ts --project scripts \
-            tests/scripts/performance-google-calendar.test.ts \
-            tests/scripts/performance-tray.test.ts \
-            tests/scripts/performance-safe-storage.test.ts \
-            tests/scripts/performance-startup.test.ts \
-            tests/scripts/performance-alert.test.ts \
-            tests/scripts/performance-packaged-probe.test.ts \
-            tests/scripts/performance-build-package.test.ts
+        run: bunx vitest run -c vitest.workspace.ts --project scripts tests/scripts/performance-
 
       - name: Run measurement scripts (blocked without package is OK)
         env:
@@ -68,6 +63,13 @@ jobs:
           bun run perf:startup | tee .omo/evidence/measurement-ci/startup.json
           bun run perf:alert | tee .omo/evidence/measurement-ci/alert.json
           bun run perf:build-package | tee .omo/evidence/measurement-ci/build-package.json
+
+      # No timing gate: it only shows that every benchmark file still starts.
+      - name: Start every benchmark once
+        if: ${{ !cancelled() }}
+        env:
+          GOGMEET_BENCH_SMOKE: "1"
+        run: bunx vitest bench -c vitest.bench.config.ts --run
 
       - name: Upload synthetic receipts
         if: always()
@@ -110,44 +112,17 @@ jobs:
           set -euo pipefail
           BIN=$(find dist -type f -path '*/MacOS/GogMeet' 2>/dev/null | head -1 || true)
           if [[ -z "${BIN}" || ! -x "${BIN}" ]]; then
-            echo "native_available=false" >> "$GITHUB_OUTPUT"
-            echo "Packaged binary not found — native probes will block truthfully"
-          else
-            echo "native_available=true" >> "$GITHUB_OUTPUT"
-            echo "bin=${BIN}" >> "$GITHUB_OUTPUT"
-            echo "Using ${BIN}"
+            echo "::error::Packaging succeeded, but dist/ holds no GogMeet binary to measure"
+            exit 1
           fi
+          echo "bin=${BIN}" >> "$GITHUB_OUTPUT"
+          echo "Using ${BIN}"
 
-      - name: Native startup/tray/alert probes
-        if: steps.app.outputs.native_available == 'true'
+      # Runs every probe even after a failure, checks the receipts and fails at the end.
+      - name: Native probes
         env:
           GOGMEET_APP_PATH: ${{ steps.app.outputs.bin }}
-          GOGMEET_ARTIFACT_ARCH: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-        run: |
-          set -euo pipefail
-          OUT=.omo/evidence/measurement-ci/native-macos
-          mkdir -p "$OUT"
-          # timeout/crash → nonzero exit from measure scripts (blocked stays 0).
-          bun run perf:startup -- --output-dir "$OUT/startup"
-          bun run perf:tray -- --output-dir "$OUT/tray"
-          bun run perf:alert -- --output-dir "$OUT/alert"
-          node -e '
-            const fs=require("fs");const path=require("path");
-            const out=process.env.OUT||".omo/evidence/measurement-ci/native-macos";
-            for (const name of ["startup","tray","alert"]) {
-              const p=path.join(out, name, "receipt.json");
-              if (!fs.existsSync(p)) { console.error("missing", p); process.exit(1); }
-              const r=JSON.parse(fs.readFileSync(p,"utf8"));
-              const arr=Array.isArray(r)?r:[r];
-              for (const x of arr) {
-                if (x.productChange !== "none") { console.error("productChange", p, x); process.exit(1); }
-                if (x.nativeExecuted && (x.reason==="timeout"||x.reason==="crash")) {
-                  console.error("fatal reason should have failed script", p, x); process.exit(1);
-                }
-              }
-            }
-          '
-        continue-on-error: false
+        run: node scripts/performance/run-native-lab.mjs --output-dir .omo/evidence/measurement-ci/native-macos
 
       - name: Upload native macOS receipts
         if: always()
@@ -194,27 +169,18 @@ jobs:
           set -euo pipefail
           BIN=$(find dist -type f \( -name 'GogMeet.exe' -o -name 'gogmeet.exe' \) 2>/dev/null | head -1 || true)
           if [[ -z "${BIN}" ]]; then
-            echo "native_available=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "native_available=true" >> "$GITHUB_OUTPUT"
-            echo "bin=${BIN}" >> "$GITHUB_OUTPUT"
+            echo "::error::Packaging succeeded, but dist/ holds no GogMeet binary to measure"
+            exit 1
           fi
+          echo "bin=${BIN}" >> "$GITHUB_OUTPUT"
+          echo "Using ${BIN}"
 
-      - name: Native probes (x64 only; arm64 blocked)
-        if: steps.app.outputs.native_available == 'true'
+      # Includes the arm64 storage check, which has to be blocked on this x64 runner.
+      - name: Native probes
         env:
           GOGMEET_APP_PATH: ${{ steps.app.outputs.bin }}
           GOGMEET_ARTIFACT_ARCH: x64
-        run: |
-          set -euo pipefail
-          OUT=.omo/evidence/measurement-ci/native-windows
-          mkdir -p "$OUT"
-          bun run perf:startup -- --output-dir "$OUT/startup"
-          bun run perf:tray -- --output-dir "$OUT/tray"
-          bun run perf:alert -- --output-dir "$OUT/alert"
-          bun run perf:safe-storage -- --output-dir "$OUT/safe-storage"
-          # Explicit arm64 blocked receipt (cross-build never native on x64)
-          GOGMEET_ARTIFACT_ARCH=arm64 bun run perf:safe-storage -- --output-dir "$OUT/safe-storage-arm64-blocked"
+        run: node scripts/performance/run-native-lab.mjs --output-dir .omo/evidence/measurement-ci/native-windows
 
       - name: Upload native Windows receipts
         if: always()
