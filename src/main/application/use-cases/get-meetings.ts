@@ -1,3 +1,4 @@
+import type { CalendarRefreshReason } from "../../../domain/entities/calendar-publication.js";
 import type {
   CalendarPermission,
   CalendarResult,
@@ -16,13 +17,16 @@ export interface GetMeetingsDeps {
 }
 
 export interface GetMeetings {
-  execute(signal?: AbortSignal): Promise<CalendarResult>;
+  execute(signal?: AbortSignal, reason?: CalendarRefreshReason): Promise<CalendarResult>;
 }
 
 export function createGetMeetings(deps: GetMeetingsDeps): GetMeetings {
   return {
-    async execute(signal: AbortSignal = new AbortController().signal): Promise<CalendarResult> {
-      const result = await deps.calendar.getEvents(signal);
+    async execute(
+      signal: AbortSignal = new AbortController().signal,
+      reason: CalendarRefreshReason = "background",
+    ): Promise<CalendarResult> {
+      const result = await deps.calendar.getEvents(signal, reason);
       signal.throwIfAborted();
       const prev = deps.getUiState();
       const oauthConfigured = deps.calendar.isOAuthConfigured?.() ?? false;
@@ -91,7 +95,12 @@ export function createGetMeetings(deps: GetMeetingsDeps): GetMeetings {
         return result;
       }
 
-      const permission = await deps.calendar.getPermissionStatus().catch(() => "denied" as const);
+      // EventKit itself has just refused. An OAuth provider uses the same code when nobody has
+      // signed in yet, which is no refusal, so that one is asked.
+      const permission =
+        result.code === "permission-denied" && !oauthConfigured
+          ? "denied"
+          : await deps.calendar.getPermissionStatus().catch(() => prev.permission);
       signal.throwIfAborted();
       deps.setCachedPermission(permission);
       const next: Partial<CalendarUiState> = {

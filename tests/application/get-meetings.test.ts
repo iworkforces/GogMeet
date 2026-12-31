@@ -244,4 +244,48 @@ describe("createGetMeetings", () => {
     expect(uiState.lastError).toBe("no calendars");
     expect(cachedPermission).toBe("denied");
   });
+
+  it("takes a refusal from the poll itself, without asking the provider again", async () => {
+    vi.mocked(calendar.isOAuthConfigured!).mockReturnValue(false);
+    vi.mocked(calendar.getEvents).mockResolvedValue({
+      kind: "err",
+      error: "calendar access denied",
+      code: "permission-denied",
+    });
+
+    await create().execute();
+
+    expect(calendar.getPermissionStatus).not.toHaveBeenCalled();
+    expect(uiState).toMatchObject({ permission: "denied", phase: "error" });
+    expect(cachedPermission).toBe("denied");
+  });
+
+  it("asks an OAuth provider, which reports a missing sign-in with the same code", async () => {
+    vi.mocked(calendar.getEvents).mockResolvedValue({
+      kind: "err",
+      error: "Not connected",
+      code: "permission-denied",
+    });
+    vi.mocked(calendar.getPermissionStatus).mockResolvedValue("not-determined");
+
+    await create().execute();
+
+    expect(uiState.permission).toBe("not-determined");
+    expect(cachedPermission).toBe("not-determined");
+  });
+
+  it("keeps the known permission when the provider cannot tell", async () => {
+    uiState = { ...uiState, permission: "granted" };
+    vi.mocked(calendar.getEvents).mockResolvedValue({
+      kind: "err",
+      error: "Install the Xcode Command Line Tools",
+      code: "unknown",
+    });
+    vi.mocked(calendar.getPermissionStatus).mockRejectedValue(new Error("no helper"));
+
+    await create().execute();
+
+    expect(uiState).toMatchObject({ permission: "granted", phase: "error" });
+    expect(cachedPermission).toBe("granted");
+  });
 });
