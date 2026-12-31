@@ -94,54 +94,67 @@ success "Source build complete."
 info "Packaging macOS arm64 DMG…"
 
 if [[ "$SIGN_MODE" == "developer-id" ]]; then
-  # Full Developer ID signing — Gatekeeper will accept the app
-  CSC_NAME="$DEVELOPER_ID" bun x electron-builder --mac dmg --arm64
+  # Full Developer ID signing — Gatekeeper will accept the app.
+  # electron-builder rejects names that still carry the certificate type.
+  CSC_NAME="${DEVELOPER_ID#Developer ID Application: }" \
+    bun x electron-builder --mac dmg --arm64 --publish never
 else
-  # Ad-hoc signing — usable on the same machine after quarantine removal
-  CSC_IDENTITY_AUTO_DISCOVERY=false bun x electron-builder --mac dmg --arm64
+  # Ad-hoc signing — usable on another Mac after quarantine removal.
+  # The hardened runtime makes macOS compare the Team IDs of the process and the
+  # frameworks it loads. Ad-hoc signatures have none, and dyld stops the app with
+  #   "mapping process and mapped file (non-platform) have different Team IDs"
+  # So sign the whole app without that runtime, and make the DMG from this copy.
+  APP_BUNDLE="dist/mac-arm64/GogMeet.app"
+  export CSC_IDENTITY_AUTO_DISCOVERY=false
+  bun x electron-builder --mac --dir --arm64 --publish never
+
+  info "Signing app bundle (deep, ad-hoc, no hardened runtime): ${APP_BUNDLE}…"
+  codesign --force --deep --sign - "$APP_BUNDLE"
+
+  bun x electron-builder --mac dmg --arm64 --prepackaged "$APP_BUNDLE" --publish never
+fi
+
+DMG_FILE=$(find dist -maxdepth 1 -name '*.dmg' | head -1)
+[[ -n "$DMG_FILE" ]] || error "electron-builder produced no DMG in dist/."
+
+if [[ "$SIGN_MODE" == "adhoc" ]]; then
+  info "Ad-hoc signing DMG: ${DMG_FILE}…"
+  codesign --force --sign - "$DMG_FILE"
 fi
 
 success "DMG build complete."
 
-# ── 5. Re-sign .app (ad-hoc deep) + sign the DMG ────────────────────────────
-# electron-builder signs with --runtime (hardened runtime) which causes macOS
-# to enforce Team ID consistency between the process and loaded frameworks.
-# With ad-hoc signing (TeamIdentifier=not set) this triggers a dyld error:
-#   "mapping process and mapped file (non-platform) have different Team IDs"
-# Fix: deep-re-sign the whole .app *without* --runtime so all components are
-# consistently plain-adhoc, then sign the DMG for quarantine compatibility.
-if [[ "$SIGN_MODE" == "adhoc" ]]; then
-  APP_BUNDLE=$(find dist/mac-arm64 -maxdepth 1 -name '*.app' | head -1)
-  if [[ -n "$APP_BUNDLE" ]]; then
-    info "Re-signing app bundle (deep, ad-hoc, no hardened runtime): ${APP_BUNDLE}…"
-    codesign --force --deep --sign - "$APP_BUNDLE"
-    success "App bundle re-signed."
-  fi
-
-  DMG_FILE=$(find dist -maxdepth 1 -name '*.dmg' | head -1)
-  if [[ -n "$DMG_FILE" ]]; then
-    info "Ad-hoc signing DMG: ${DMG_FILE}…"
-    codesign --force --sign - "$DMG_FILE"
-    success "DMG signed (ad-hoc)."
-  fi
-fi
-
-# ── 5.5. Rename DMG with environment suffix ──────────────────────────────────────
+# ── 5. Rename DMG with environment suffix ────────────────────────────────────
 if [[ -n "$ENVIRONMENT" ]]; then
-  DMG_FILE=$(find dist -maxdepth 1 -name '*.dmg' | head -1)
-  if [[ -n "$DMG_FILE" ]]; then
-    # Get filename without extension and construct new name
-    DMG_DIR=$(dirname "$DMG_FILE")
-    DMG_BASE=$(basename "$DMG_FILE" .dmg)
-    NEW_DMG="${DMG_DIR}/${DMG_BASE}-${ENVIRONMENT}.dmg"
-
-    info "Renaming DMG with environment suffix: ${NEW_DMG}…"
-    mv "$DMG_FILE" "$NEW_DMG"
-    success "DMG renamed: ${NEW_DMG}"
-  fi
+  NEW_DMG="${DMG_FILE%.dmg}-${ENVIRONMENT}.dmg"
+  info "Renaming DMG with environment suffix: ${NEW_DMG}…"
+  mv "$DMG_FILE" "$NEW_DMG"
+  DMG_FILE="$NEW_DMG"
+  success "DMG renamed: ${NEW_DMG}"
 fi
 
-# ── 6. Report artefacts ───────────────────────────────────────────────────────
+# ── 6. Check the app inside the DMG ──────────────────────────────────────────
+# That copy is the one people install.
+info "Checking the app inside ${DMG_FILE}…"
+MOUNT_POINT="$(cd "$(mktemp -d)" && pwd -P)"
+
+unmount_dmg() {
+  if [[ "$(mount)" == *" on ${MOUNT_POINT} "* ]]; then
+    hdiutil detach "$MOUNT_POINT" >/dev/null || hdiutil detach "$MOUNT_POINT" -force >/dev/null
+  fi
+  rmdir "$MOUNT_POINT"
+}
+trap unmount_dmg EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+hdiutil attach "$DMG_FILE" -readonly -nobrowse -mountpoint "$MOUNT_POINT" >/dev/null
+codesign --verify --deep --strict "$MOUNT_POINT/GogMeet.app" \
+  || error "The app inside ${DMG_FILE} has no valid signature."
+codesign -dvv "$MOUNT_POINT/GogMeet.app" 2>&1 | grep -E '^(CodeDirectory|Signature|Authority)' || true
+success "The app inside the DMG is signed."
+
+# ── 7. Report artefacts ───────────────────────────────────────────────────────
 echo ""
 echo -e "${BOLD}Artefacts in dist/${RESET}"
 find dist -maxdepth 2 \( -name "*.dmg" \) | sort | while read -r f; do
@@ -150,7 +163,7 @@ find dist -maxdepth 2 \( -name "*.dmg" \) | sort | while read -r f; do
 done
 echo ""
 
-# ── 7. Post-install instructions ─────────────────────────────────────────────
+# ── 8. Post-install instructions ─────────────────────────────────────────────
 if [[ "$SIGN_MODE" == "adhoc" ]]; then
   echo -e "${BOLD}To run the app after copying to /Applications:${RESET}"
   echo    "  sudo xattr -rd com.apple.quarantine \"/Applications/GogMeet.app\""
