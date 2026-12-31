@@ -1,5 +1,6 @@
-import { bench, describe, vi } from "vitest";
+import { describe, test, vi } from "vitest";
 import { DEFAULT_SETTINGS } from "../../src/domain/entities/settings.js";
+import { benchRun } from "./bench-run.js";
 
 vi.mock("electron", () => ({
   ipcMain: {
@@ -10,7 +11,9 @@ vi.mock("electron", () => ({
 const { typedHandle } = await import("../../src/main/ipc-handlers/shared.js");
 
 describe("ipc handler benchmark", () => {
-  bench("typedHandle/settings:get registration", () => {
-    typedHandle("settings:get", () => DEFAULT_SETTINGS);
+  test("typedHandle/settings:get registration", async ({ bench }) => {
+    await bench("typedHandle/settings:get registration", () => {
+      typedHandle("settings:get", () => DEFAULT_SETTINGS);
+    }).run(benchRun());
   });
 });

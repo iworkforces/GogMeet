@@ -1,9 +1,10 @@
-import { bench, describe } from "vitest";
+import { describe, test } from "vitest";
 import { parseEvents } from "../../src/main/swift/event-parser.js";
 import {
   generateCalendarParserFixtures,
   preflightCalendarParserFixtures,
 } from "./calendar-parser-fixtures.js";
+import { benchRun } from "./bench-run.js";
 
 // Fixtures generated outside timed regions.
 const fixtures = generateCalendarParserFixtures();
@@ -25,12 +26,11 @@ describe("calendar parser benchmark (production JSONL)", () => {
 
   for (const fixture of fixtures) {
     if (fixture.kind === "malformed") continue; // preflight-only
-    bench(
-      `parseEvents/${fixture.kind}`,
-      () => {
+    const name = `parseEvents/${fixture.kind}`;
+    test(name, async ({ bench }) => {
+      await bench(name, () => {
         parseEvents(fixture.raw);
-      },
-      { warmupIterations: 5, iterations: 30 },
-    );
+      }).run(benchRun({ warmupIterations: 5, iterations: 30 }));
+    });
   }
 });

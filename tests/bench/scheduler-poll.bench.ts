@@ -1,4 +1,4 @@
-import { bench, describe } from "vitest";
+import { describe, test } from "vitest";
 import { eventListSignature } from "../../src/domain/services/event-signature.js";
 import {
   asTestEventId,
@@ -6,6 +6,7 @@ import {
   createMockEvent,
   isoFromNow,
 } from "../helpers/test-utils.js";
+import { benchRun } from "./bench-run.js";
 
 const EVENT_COUNT = 20;
 
@@ -20,7 +21,9 @@ const events = Array.from({ length: EVENT_COUNT }, (_, index) =>
 );
 
 describe("scheduler poll signature benchmark", () => {
-  bench("eventListSignature/20 events", () => {
-    eventListSignature(events);
+  test("eventListSignature/20 events", async ({ bench }) => {
+    await bench("eventListSignature/20 events", () => {
+      eventListSignature(events);
+    }).run(benchRun());
   });
 });

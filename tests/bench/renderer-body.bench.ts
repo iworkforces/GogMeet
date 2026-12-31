@@ -1,9 +1,10 @@
-import { bench, describe } from "vitest";
+import { describe, test } from "vitest";
 import { renderBody } from "../../src/renderer/rendering/body.js";
 import type { CalendarProvenance } from "../../src/renderer/lib/apply-events-push.js";
 import type { AppState } from "../../src/shared/app-state.js";
 import { DEFAULT_SETTINGS } from "../../src/domain/entities/settings.js";
 import { asTestEventId, asTestIsoUtc, createMockEvent, isoFromNow } from "../helpers/test-utils.js";
+import { benchRun } from "./bench-run.js";
 
 const EVENT_COUNT = 20;
 const provenance: CalendarProvenance = {
@@ -26,7 +27,9 @@ const state: AppState = {
 };
 
 describe("renderer body benchmark", () => {
-  bench("renderBody/20 events", () => {
-    renderBody(state, DEFAULT_SETTINGS, provenance);
+  test("renderBody/20 events", async ({ bench }) => {
+    await bench("renderBody/20 events", () => {
+      renderBody(state, DEFAULT_SETTINGS, provenance);
+    }).run(benchRun());
   });
 });
