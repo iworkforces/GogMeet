@@ -6,20 +6,19 @@
  * Usage: bun run perf:tray -- --output-dir <dir>
  * Optional: GOGMEET_APP_PATH=/path/to/packaged/binary
  */
-import { join } from "node:path";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { isMainScript } from "../entrypoint.mjs";
 import {
-  percentile,
-  coefficientOfVariation,
-  writeReceiptJson,
-  exitCodeFromProbeResult,
-  exitCodeForNativeOutcome,
+  blocked,
+  protocolFailure,
+  receiptOutcome,
+  rejectedByThreshold,
+  resolveOutputDir,
+  retained,
+  summarizeDurations,
+  writeOutcomeReceipt,
 } from "./helpers/stats.mjs";
-import {
-  createProbeUserDataDir,
-  cleanupProbeUserDataDir,
-  launchPackagedProbe,
-} from "./helpers/packaged-probe.mjs";
+import { readTraceRows, runProbe } from "./helpers/packaged-probe.mjs";
 
 export const TRAY_SIZES = Object.freeze([20, 200, 1000]);
 
@@ -49,170 +48,133 @@ export function timeSyntheticBuild(eventCount, iterations = 30) {
   return durations;
 }
 
+/**
+ * What became of the probe's requests, by menu size. The tray writes one row per rebuild, and the
+ * probe one per request before it, so a rebuild answers every request since the last one. Forced
+ * rebuilds cannot be skipped and only give the time a menu takes.
+ */
 export function parseTrayTrace(jsonlText) {
-  const lines = String(jsonlText)
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const bySize = new Map();
-  let installs = 0;
-  let skips = 0;
-  let hasTerminal = false;
-  for (const line of lines) {
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      return { ok: false, reason: "malformed-jsonl" };
-    }
-    if (row.operation === "probe-terminal") {
-      hasTerminal = true;
+  const trace = readTraceRows(jsonlText);
+  if (!trace.ok) return trace;
+  const sizes = Object.fromEntries(
+    TRAY_SIZES.map((size) => [
+      size,
+      { signalsSent: 0, merged: 0, skipped: 0, installed: 0, forcedMs: [] },
+    ]),
+  );
+  let asked = false;
+  let waiting = [];
+  for (const row of trace.rows) {
+    if (row.operation === "tray-request") {
+      if (!TRAY_SIZES.includes(row.count)) return protocolFailure("unknown-tray-size");
+      asked = true;
+      waiting.push(row);
       continue;
     }
-    if (row.operation !== "tray-rebuild") continue;
-    if (row.count === 0 && row.durationMs === 0) {
-      skips += 1;
-      continue;
-    }
-    if (Number.isFinite(row.durationMs) && row.durationMs > 0) {
-      installs += 1;
-      const n = row.count ?? 0;
-      if (!bySize.has(n)) bySize.set(n, []);
-      bySize.get(n).push(row.durationMs);
-    }
+    // The tray builds its first menu before the first request.
+    if (row.operation !== "tray-rebuild" || !asked) continue;
+    if (waiting.length === 0) return protocolFailure("unrequested-tray-rebuild");
+
+    const [{ count: size }] = waiting;
+    const signals = waiting.filter((request) => request.phase === "signal").length;
+    const forced = signals < waiting.length;
+    waiting = [];
+    const skipped = !forced && row.count === 0 && row.durationMs === 0;
+    if (!skipped && row.count !== size) return protocolFailure("tray-size-mismatch");
+
+    const seen = sizes[size];
+    seen.signalsSent += signals;
+    if (forced) seen.forcedMs.push(row.durationMs);
+    else if (skipped) seen.skipped += 1;
+    else seen.installed += 1;
+    seen.merged = seen.signalsSent - seen.skipped - seen.installed;
   }
-  if (!hasTerminal) return { ok: false, reason: "missing-terminal" };
-  if (installs === 0) return { ok: false, reason: "no-installs" };
-  return { ok: true, bySize, installs, skips };
+  if (waiting.length > 0) return protocolFailure("unanswered-tray-request");
+
+  const answered = ({ skipped, installed }) => skipped + installed;
+  if (!Object.values(sizes).some(answered)) return protocolFailure("no-tray-signals");
+  const incomplete = TRAY_SIZES.filter(
+    (size) => answered(sizes[size]) === 0 || sizes[size].forcedMs.length === 0,
+  );
+  if (incomplete.length > 0) return protocolFailure(`incomplete-tray-size:${incomplete.join(",")}`);
+  return { ok: true, sizes };
 }
 
 export function evaluateTrayRetained({ duplicatePairRate, projectedReduction, p95SavingMs, cv }) {
-  if (duplicatePairRate < 0.5) return { ok: false, reason: "duplicate-pair-rate" };
-  if (projectedReduction < 0.25) return { ok: false, reason: "projected-reduction" };
-  if (p95SavingMs < 1) return { ok: false, reason: "p95-saving" };
-  if (typeof cv === "number" && cv >= 0.1) return { ok: false, reason: "cv" };
-  return { ok: true };
+  if (duplicatePairRate < 0.5) return rejectedByThreshold("duplicate-pair-rate");
+  if (projectedReduction < 0.25) return rejectedByThreshold("projected-reduction");
+  if (p95SavingMs < 1) return rejectedByThreshold("p95-saving");
+  if (typeof cv === "number" && cv >= 0.1) return rejectedByThreshold("cv");
+  return retained("thresholds-met");
 }
 
-function parseArgs(argv) {
-  let outputDir = join(
-    process.cwd(),
-    ".omo/evidence/gogmeet-performance-stability-hardening/task-8-tray",
-  );
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--output-dir" && argv[i + 1]) {
-      outputDir = argv[i + 1];
-      i++;
-    }
+/** Judge each menu size by itself; together, 20 and 1,000 meetings always vary too much. */
+export function judgeTraySizes(sizes) {
+  const total = { signalsSent: 0, merged: 0, skipped: 0, installed: 0 };
+  const judged = {};
+  const met = [];
+  // Observed skips only — never floor the rate to invent retention.
+  const rateOf = ({ skipped, installed }) => skipped / (skipped + installed);
+  for (const [size, { forcedMs, ...signals }] of Object.entries(sizes)) {
+    for (const name of Object.keys(total)) total[name] += signals[name];
+    const duplicatePairRate = rateOf(signals);
+    const { sampleCount, p50, p95, coefficientOfVariation: cv } = summarizeDurations(forcedMs);
+    // Projected reduction from observed skips; p95Saving uses the p95 of a rebuild as lower bound.
+    const outcome = evaluateTrayRetained({
+      duplicatePairRate,
+      projectedReduction: duplicatePairRate,
+      p95SavingMs: p95,
+      cv,
+    });
+    if (outcome.ok) met.push(size);
+    const { status, reason } = receiptOutcome(outcome);
+    judged[size] = { ...signals, duplicatePairRate, sampleCount, p50, p95, cv, status, reason };
   }
-  return { outputDir };
+  const outcome =
+    met.length > 0
+      ? retained(`thresholds-met:${met.join(",")}`)
+      : rejectedByThreshold("no-size-meets-thresholds");
+  return { outcome, details: { ...total, duplicatePairRate: rateOf(total), sizes: judged } };
 }
 
 async function main() {
-  const { outputDir } = parseArgs(process.argv.slice(2));
-  mkdirSync(outputDir, { recursive: true });
+  const outputDir = resolveOutputDir(
+    process.argv.slice(2),
+    "gogmeet-performance-stability-hardening/task-8-tray",
+  );
   const appPath = process.env["GOGMEET_APP_PATH"];
-  const hostPlatform = process.platform;
-  const hostArch = process.arch;
+  const conclude = (outcome, details) =>
+    writeOutcomeReceipt(outputDir, "tray-menu-rebuild", outcome, {
+      hostPlatform: process.platform,
+      hostArch: process.arch,
+      artifactArch: process.arch,
+      ...details,
+    });
 
   if (!appPath || !existsSync(appPath)) {
-    writeReceiptJson(outputDir, {
-      experiment: "tray-menu-rebuild",
-      status: "blocked",
-      reason: "native-runner-unavailable",
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch: hostArch,
-      nativeExecuted: false,
+    return conclude(blocked("native-runner-unavailable"), {
       // Reference only — not native.
       syntheticReferenceOnly: {
         rebuildsPerSuccessfulPoll: 2,
         sizes: TRAY_SIZES,
       },
     });
-    return 0;
   }
 
-  const userDataDir = createProbeUserDataDir();
-  try {
-    const result = await launchPackagedProbe({
-      electronPath: appPath,
-      mode: "tray",
-      userDataDir,
-      outputDir,
-      timeoutMs: 90_000,
-    });
-    if (result.status !== "ok" || !result.tracePath) {
-      const status = result.status === "blocked" ? "blocked" : "rejected";
-      writeReceiptJson(outputDir, {
-        experiment: "tray-menu-rebuild",
-        status,
-        reason: result.status,
-        productChange: "none",
-        hostPlatform,
-        hostArch,
-        artifactArch: hostArch,
-        nativeExecuted: result.status !== "blocked",
-      });
-      return exitCodeFromProbeResult(result, status, result.status);
-    }
-    const parsed = parseTrayTrace(readFileSync(result.tracePath, "utf8"));
-    if (!parsed.ok) {
-      writeReceiptJson(outputDir, {
-        experiment: "tray-menu-rebuild",
-        status: "rejected",
-        reason: parsed.reason,
-        productChange: "none",
-        hostPlatform,
-        hostArch,
-        artifactArch: hostArch,
-        nativeExecuted: true,
-      });
-      return exitCodeForNativeOutcome(parsed.reason);
-    }
-    const allDurations = [...parsed.bySize.values()].flat();
-    const sorted = [...allDurations].sort((a, b) => a - b);
-    const p95 = percentile(sorted, 95);
-    const cv = coefficientOfVariation(allDurations);
-    // Observed coalescing only — never floor the rate to invent retention.
-    const attempted = parsed.installs + parsed.skips;
-    const duplicatePairRate = attempted > 0 ? parsed.skips / attempted : 0;
-    // Projected reduction from observed skips; p95Saving uses install p95 as lower bound.
-    const retained = evaluateTrayRetained({
-      duplicatePairRate,
-      projectedReduction: duplicatePairRate,
-      p95SavingMs: p95 ?? 0,
-      cv,
-    });
-    writeReceiptJson(outputDir, {
-      experiment: "tray-menu-rebuild",
-      status: retained.ok ? "retained" : "rejected",
-      reason: retained.ok ? "thresholds-met" : retained.reason,
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch: hostArch,
-      nativeExecuted: true,
-      installs: parsed.installs,
-      signatureSkips: parsed.skips,
-      duplicatePairRate,
-      sizes: Object.fromEntries(
-        [...parsed.bySize.entries()].map(([k, v]) => [
-          k,
-          { p50: percentile([...v].sort((a, b) => a - b), 50), p95: percentile([...v].sort((a, b) => a - b), 95) },
-        ]),
-      ),
-    });
-    return 0;
-  } finally {
-    cleanupProbeUserDataDir(userDataDir);
-  }
+  const parsed = await runProbe({
+    electronPath: appPath,
+    mode: "tray",
+    outputDir,
+    timeoutMs: 90_000,
+    parse: parseTrayTrace,
+  });
+  if (!parsed.ok) return conclude(parsed);
+
+  const { outcome, details } = judgeTraySizes(parsed.sizes);
+  return conclude(outcome, details);
 }
 
-const isMain =
-  process.argv[1]?.endsWith("measure-tray.mjs");
-if (isMain) {
+if (isMainScript(import.meta.url)) {
   main()
     .then((code) => process.exit(typeof code === "number" ? code : 0))
     .catch((err) => {
