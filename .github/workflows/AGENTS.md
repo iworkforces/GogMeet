@@ -1,13 +1,13 @@
 # GitHub Workflows
 
-CI/release automation for the Electron app (macOS + Windows). Keep workflow behavior aligned with `package.json`, `.nvmrc` (Node **26**), `scripts/validate-node.mjs`, and packaging guidance in `build/AGENTS.md`. Host package manager: Bun (`packageManager: bun@1.4.1`). Typecheck in CI uses `@typescript/native` via `bun run typecheck`.
+CI/release automation for the Electron app (macOS + Windows). Keep workflow behavior aligned with `package.json`, `.nvmrc` (Node **26**), `scripts/validate-node.mjs`, and packaging guidance in `build/AGENTS.md`. Host package manager: Bun (`packageManager: bun@1.5.0`). Typecheck in CI uses `@typescript/native` via `bun run typecheck`.
 
 ## Files
 
 | File | Role |
 | --- | --- |
 | `pr-check.yml` | PR/push validation on `develop` and `main`: quality gates on macOS + Windows, full and changed-source coverage, and Node 26 icon-drift validation (mac only). |
-| `release.yml` | A `main` push creates `v${package.json.version}` when missing and, in that same run, packages `release-mac` / `release-win` onto one GitHub Release. Non-beta `v*` tags package too. |
+| `release.yml` | A `main` push creates `v${package.json.version}` when missing and, in that same run, packages `release-mac` / `release-win` and publishes one GitHub Release. Pushed `vX.Y.Z` tags do the same. Published versions are skipped. |
 | `beta-release.yml` | Push to `develop` (e.g. after PR merge): parallel **mac + Windows** packaging into one **GitHub pre-release** with an auto-incremented beta tag. |
 | `measurement.yml` | Weekly (Mon 06:00 UTC) + `workflow_dispatch` measurement lab: synthetic harnesses on macOS/Windows; does **not** ship product changes or gate PRs. |
 
@@ -19,43 +19,49 @@ CI/release automation for the Electron app (macOS + Windows). Keep workflow beha
 - Uses pinned `actions/checkout` and `oven-sh/setup-bun` SHAs; keep pins intentional when upgrading.
 - The `check` checkout uses `fetch-depth: 0` so a PR can compare with `github.event.pull_request.base.sha` and a push can compare with `github.event.before`. For an initial push with GitHub's all-zero `before` SHA, it resolves `HEAD^` and reuses that resolved base for changed-source coverage.
 - `check` runs `bun install --frozen-lockfile`, `bun run lint`, `bun run format:check`, `bun run typecheck`, **`bun run guardrails`**, **`bun run guardrails:tests`**, **`bun run check:swift-package-layout`**, `bun run build`, and one `bun run test:coverage`.
-- It lists added, copied, modified, and renamed `src/**/*.ts` files. When the list is nonempty, it runs related tests and a separate text coverage report with Vitest `--coverage.changed`. That report step **disables percentage floors** (`--coverage.thresholds.*=0`); global floors remain only on the full `test:coverage` step.
+- It lists added, copied, modified, and renamed `src/**/*.ts` files. When the list is nonempty, it runs related tests and a separate text coverage report with Vitest `--coverage.changed`. That report step **disables every percentage floor** (`--coverage.thresholds=false`; zeroing the four overall ones would leave the floors per area on). The floors apply to the full `test:coverage` step.
 - `validate-node` remains **macos-latest only** (iconutil / icns). Sets up Bun plus Node from `.nvmrc` (currently 26), runs `bun run validate:node`, then `git diff --exit-code` for icon drift including `build/icon.ico` and Windows tray PNGs.
 
 ## Beta Release (`develop`)
 
 - Triggers on every push to `develop` (including PR merges). Concurrency group `beta-release-${{ github.ref }}` serializes runs so beta numbers do not collide.
-- **`prepare`** (`macos-latest`): compute next `v${base}-beta-N` / app version `${base}-beta.N`; create and push the annotated tag on the develop tip; open an empty GitHub **pre-release** shell (notes/body) so parallel jobs only attach assets.
-- **`beta-mac`** (`macos-latest`, needs prepare): temporarily set `package.json` version to the beta app version; `package:mac` signed when Apple secrets are complete else `CSC_IDENTITY_AUTO_DISCOVERY=false`; signed path runs `verify:macos-release`; uploads DMG/ZIP + `SHA256SUMS-mac.txt` (+ `latest-mac.yml` when present).
-- **`beta-win`** (`windows-latest`, needs prepare): same version bump; optional `WIN_CSC_*` → `CSC_*` (unsigned dogfood if absent, K30); sequential `package:win:x64` then `package:win:arm64`; `merge:windows-latest-yml` (K25); `REQUIRE_UPDATER_YML=1 verify:windows-release`; uploads four exes + `latest.yml` + `SHA256SUMS-win.txt`. Bake `GOOGLE_OAUTH_CLIENT_ID` when present so Connect Google works in beta installers.
-- Both platform jobs attach to the **same** pre-release (`prerelease: true`, `make_latest: false`). Use separate checksum fragments to avoid race overwrites.
+- **`prepare`** (`ubuntu-latest`): compute the next tag `v${base}-beta.N`, which is `v` plus the app version; create and push the annotated tag on the develop tip. It counts older `v${base}-beta-N` tags too. electron-updater reads the channel from the tag, so keep the dot form.
+- **`beta-mac`** (`macos-latest`, needs prepare): temporarily set `package.json` version to the beta app version; `package:mac` signed when Apple secrets are complete else `CSC_IDENTITY_AUTO_DISCOVERY=false`; every build runs `verify:macos-release --inventory-only`, the signed path also the full `verify:macos-release`.
+- **`beta-win`** (`windows-latest`, needs prepare): same version bump; optional `WIN_CSC_*` → `CSC_*` (unsigned dogfood if absent, K30); sequential `package:win:x64` then `package:win:arm64`; `merge:windows-latest-yml` (K25); `REQUIRE_UPDATER_YML=1 verify:windows-release`. `GOOGLE_OAUTH_CLIENT_ID` goes to both builds and to the check, which fails when a bundle lacks it.
+- **`publish`**: see below. The release is a pre-release and never latest.
 - Do not commit the temporary beta `package.json` version bump; the git tag always points at the untouched develop commit.
-- Do not use `-beta-` tags for official releases; beta tags are owned by this workflow (official `release.yml` skips them).
+- Do not use tags with a prerelease suffix for official releases; beta tags are owned by this workflow (`release.yml` ignores `v*-*`).
 
 ## Official Release (`main` / `v*`)
 
-- A `main` push creates and pushes `v${package.json.version}` only when missing. Packaging runs in the **same** workflow (GITHUB_TOKEN tag pushes do not start new runs).
-- **`prepare`**: resolve/create the official tag; when `run_release=true`, open a GitHub **Release shell** (notes/body, `make_latest: true`) so parallel jobs only attach assets.
-- On `v*` tags (non-beta), when `run_release=true`:
-  - **`release-mac`**: Apple secrets → signed `package:mac` + verify, or unsigned fallback; uploads DMG/ZIP + `SHA256SUMS-mac.txt` (+ `latest-mac.yml` when present).
-  - **`release-win`**: LF checkout; optional `WIN_CSC_*`; sequential `package:win:x64` / `package:win:arm64`; merge `latest.yml`; verify; uploads four exes + `latest.yml` + `SHA256SUMS-win.txt`. Prefer `github.token` for `GH_TOKEN` (not an empty `secrets.GITHUB_TOKEN`).
-- Both attach to the **same** Release. Separate checksum fragments avoid race overwrites.
+- The concurrency group `official-release` runs one release at a time and never cancels one, so the tag push and the main push of a version cannot build twice.
+- **`prepare`** (`ubuntu-latest`): `scripts/release-decision.mjs` decides from the version, the remote tag and the release state. A published version is skipped with a green run and a line in the summary; a tag alone or a draft continues. A failed lookup fails the job. The tag `v${package.json.version}` is created only when missing. Packaging runs in the **same** workflow (GITHUB_TOKEN tag pushes do not start new runs).
+- **`release-mac`** / **`release-win`**: same build and check order as the beta jobs, from the tagged commit.
+- **`publish`**: see below. The release becomes latest.
+
+## Publishing (both workflows)
+
+- Platform jobs build, verify, write their checksum fragment, and hand files over with `upload-artifact`. They have no write permission and never touch the release.
+- `publish` (`ubuntu-latest`, needs all other jobs) downloads both artifacts, stops when the tag already has a public release, uploads everything to a **draft**, compares it with `scripts/verify-release-assets.mjs`, and runs `gh release edit --draft=false` as its last step. It gets no signing secrets.
+- Installed apps only see public releases, so they stay on the previous version until that last step. A re-run of failed jobs reuses the draft.
+- A new release file needs three places: the hand-over list, the `files` list of `publish`, and the expected names in `scripts/`. `tests/scripts/windows-release-workflow-policy.test.ts` compares the lists; `tests/scripts/release-workflow-steps.test.ts` runs the `prepare` and `publish` scripts with stubbed `git` and `gh`.
 
 ## Measurement lab
 
 - Scheduled evidence collection for the stability/measurement plan (`docs/plans/gogmeet-performance-stability-hardening.md`, `docs/performance/measurement-lab.md`). Does **not** ship product optimizations or gate PRs.
-- **Synthetic** matrix (macOS + Windows): script unit tests + harnesses without package (`blocked` OK).
-- **Native** jobs (separate, non-PR): host-matching `package:*:dir` then startup/tray/alert (macOS) or +safeStorage (Windows x64); arm64 cross-build is explicitly blocked; upload with `if: always()`.
-- Launched probe crash/timeout → measure scripts exit **1** (blocked stays 0); native job fails. Keep this workflow out of PR gates.
+- **Synthetic** matrix (macOS + Windows): script unit tests + harnesses without package (`blocked` OK), then every benchmark file started once with `GOGMEET_BENCH_SMOKE=1`. No timing gate.
+- **Native** jobs (separate, non-PR): host-matching `package:*:dir`, then `scripts/performance/run-native-lab.mjs`: startup/tray/alert, on Windows x64 also safeStorage and an arm64 storage check that has to be blocked. No packaged binary fails the job. Upload with `if: always()`.
+- A failed probe does not stop the next one; the runner checks all receipts and fails the job at the end with a list. Keep this workflow out of PR gates.
 - Receipts always `productChange: "none"`; synthetic never claims `nativeExecuted: true`.
 - Uses the same Bun install + LF-on-Windows patterns as other workflows where applicable.
 
 ## Anti-Patterns
 
 - Do not remove `fetch-depth: 0`; the PR check needs base comparisons and the release/beta jobs need tag visibility.
-- Do not mark beta pre-releases as `make_latest: true` or omit `prerelease: true`.
+- Do not mark beta pre-releases as latest or omit `prerelease: true`.
+- Do not upload to a release from a platform job, or without `draft: true`: the upload action publishes the draft otherwise.
 - Do not commit the temporary beta `package.json` version bump from CI.
-- Do not add custom Apple password variables or a warning-only artifact check on **official** release. Built-in Electron Builder notarization path and the verifier own official-release proof.
+- Do not add custom Apple password variables or a warning-only artifact check on **official** release. `build/notarize.cjs` and the verifier own official-release proof.
 - Do not hand-edit generated icons to satisfy workflow drift; regenerate through `scripts/generate-calendar-tray-icons.mjs`.
 - Do not duplicate build/package rules here; source of truth remains package scripts plus `electron-builder.yml`.
 - Do not turn `measurement.yml` into a PR-blocking quality gate.
