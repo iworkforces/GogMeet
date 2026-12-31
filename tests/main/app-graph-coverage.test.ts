@@ -61,6 +61,7 @@ const {
     getLastKnownEvents: vi.fn().mockReturnValue(null),
     republishUiForDisplayTick: vi.fn(),
     cancelPendingBrowserOpen: vi.fn(),
+    purgeCalendarData: vi.fn(),
   };
   const watcher = {
     start: vi.fn(),
@@ -189,7 +190,8 @@ describe("createAppGraph surface coverage", () => {
       allowSleep: () => {},
     };
     graph.scheduler.initPowerCallbacks(power);
-    expect(schedulerFacade.republishUiForDisplayTick).toHaveBeenCalledOnce();
+    // Once by the disconnect above and once by the direct call.
+    expect(schedulerFacade.republishUiForDisplayTick).toHaveBeenCalledTimes(2);
 
     graph.watcher.start();
     graph.watcher.stop();

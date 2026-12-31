@@ -1,7 +1,10 @@
 import type { BrowserWindow } from "electron";
 import type { EventId } from "../../domain/entities/brand.js";
 import type { CalendarPermission, CalendarResult } from "../../domain/entities/calendar-result.js";
-import type { CalendarPublication } from "../../domain/entities/calendar-publication.js";
+import type {
+  CalendarPublication,
+  CalendarRefreshReason,
+} from "../../domain/entities/calendar-publication.js";
 import type { CalendarUiState } from "../../domain/entities/calendar-ui-state.js";
 import type { MeetingEvent } from "../../domain/entities/meeting-event.js";
 import type { AppSettings } from "../../domain/entities/settings.js";
@@ -14,6 +17,7 @@ import { createSettingsFacade } from "../facades/settings.js";
 import { createShellMeetingOpener } from "../infrastructure/electron/shell-meeting-opener.js";
 import {
   createSchedulerFacade,
+  type FirstPollOutcome,
   type ForcePollOptions,
   type PowerCallbacks,
 } from "../scheduler/facade.js";
@@ -21,7 +25,7 @@ import {
 /** Calendar surface exposed on the app graph. */
 export interface AppGraphCalendar {
   /** Coordinated refresh; returns publication envelope for IPC/renderer. */
-  getEvents(): Promise<CalendarPublication>;
+  getEvents(reason?: CalendarRefreshReason): Promise<CalendarPublication>;
   /** Result-only coordinated refresh for join/shortcuts. */
   getEventsResult(): Promise<CalendarResult>;
   /** Trigger permission flow (Darwin TCC / Windows OAuth from tray or Settings). */
@@ -58,7 +62,8 @@ export interface AppGraphSettings {
 export interface AppGraphScheduler {
   /**
    * Coordinated poll; returns the publication when the poll completes.
-   * Pass `{ reason: "user" }` for tray Refresh (bypasses 10s auto coalesce).
+   * Pass `{ reason: "user" }` for tray Refresh (bypasses 10s auto coalesce) and
+   * `{ reason: "wake" }` after a sleep (retries until a result is complete).
    */
   forcePoll(options?: ForcePollOptions): Promise<CalendarPublication | null>;
   /** Cached last poll result for join/shortcuts without starting a refresh. */
@@ -66,6 +71,10 @@ export interface AppGraphScheduler {
   republishUiForDisplayTick(): void;
   /** Cancel a pending auto-open timer and mark the event fired (e.g. alert dismiss). */
   cancelPendingBrowserOpen(id: EventId): void;
+  /** Forget the retries that `forcePoll({ reason: "wake" })` asked for. */
+  cancelWakeRetry(): void;
+  /** How the first poll ended, once it has. For the startup measurement; a launch never waits. */
+  whenFirstPollSettled(): Promise<FirstPollOutcome>;
   /** Start background polling (idempotent while already running). */
   start(): void;
   /** Stop polling and clear timers; optionally preserve fired/alert suppression state. */
@@ -135,7 +144,7 @@ export function createAppGraph(overrides: AppGraphOverrides = {}): AppGraph {
     getEventsResult: calendarFacade.getCalendarEventsResult,
     requestPermission: calendarFacade.requestCalendarPermission,
     getPermissionStatus: calendarFacade.getCalendarPermissionStatus,
-    disconnect: calendarFacade.disconnectCalendar,
+    disconnect: disconnectCalendar,
     getUiState: calendarFacade.getCalendarUiState,
     warmup: calendarFacade.warmupCalendarProvider,
     invalidatePermissionCache: calendarFacade.invalidateCalendarPermissionCache,
@@ -149,19 +158,30 @@ export function createAppGraph(overrides: AppGraphOverrides = {}): AppGraph {
     ...overrides.settings,
   };
 
-  const scheduler: AppGraphScheduler = {
-    ...createSchedulerFacade({
-      calendar: {
-        refreshCalendarPublication: calendar.getEvents,
-        getLastPublication: calendarFacade.getLastPublication,
-        cancelActiveCalendarRefresh: calendarFacade.cancelActiveCalendarRefresh,
-        reportCalendarPollError: calendar.reportPollError,
-      },
-      settings: { get: settings.get },
-      opener,
-    }),
-    ...overrides.scheduler,
-  };
+  const schedulerFacade = createSchedulerFacade({
+    calendar: {
+      refreshCalendarPublication: calendar.getEvents,
+      getLastPublication: calendarFacade.getLastPublication,
+      cancelActiveCalendarRefresh: calendarFacade.cancelActiveCalendarRefresh,
+      reportCalendarPollError: calendar.reportPollError,
+    },
+    settings: { get: settings.get },
+    opener,
+  });
+  const scheduler: AppGraphScheduler = { ...schedulerFacade, ...overrides.scheduler };
+
+  /** Tray and Settings both disconnect here, the one place that sees calendar and scheduler. */
+  async function disconnectCalendar(): Promise<void> {
+    schedulerFacade.purgeCalendarData();
+    try {
+      await calendarFacade.disconnectCalendar();
+    } finally {
+      // Polling goes on during the cleanup, so a last list may have arrived meanwhile.
+      schedulerFacade.purgeCalendarData();
+      // An open popover would show the old meetings until the next poll.
+      schedulerFacade.republishUiForDisplayTick();
+    }
+  }
 
   const joinMeeting = createJoinMeeting({
     getLastKnownEvents: scheduler.getLastKnownEvents,
