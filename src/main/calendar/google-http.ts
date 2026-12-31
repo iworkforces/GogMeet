@@ -1,19 +1,35 @@
 /**
- * Bounded Google HTTP transport.
+ * Bounded Google HTTP transport on Electron's net, so requests follow the
+ * system proxy and PAC settings.
  *
  * Safety ceilings (not claimed performance optima):
  * - 15 s per-request deadline covering headers + body
- * - 8 MiB response body ceiling
+ * - 8 MiB response body ceiling (decompressed bytes)
  * - callers supply an optional upstream AbortSignal (e.g. 60 s poll budget)
  *
  * Does not implement retry loops or credential clearing — those belong to
  * oauth/provider layers.
  */
 
+import { net } from "electron";
+
 export const GOOGLE_HTTP_REQUEST_TIMEOUT_MS: number = 15_000;
 export const GOOGLE_HTTP_BODY_LIMIT_BYTES: number = 8 * 1024 * 1024;
 /** Overall poll budget for calendar list + event pages + refresh await. */
 export const GOOGLE_POLL_BUDGET_MS: number = 60_000;
+/** Longest pause after throttling, whether Google names it or the provider works it out. */
+export const GOOGLE_MAX_BACKOFF_MS: number = 32 * 60_000;
+
+/** Google compresses a response only when the user agent contains "gzip". */
+const USER_AGENT = "GogMeet (gzip)";
+
+/** Quota reasons that arrive with 403 as well as 429. */
+const RATE_LIMIT_REASONS: ReadonlySet<string> = new Set([
+  "rateLimitExceeded",
+  "userRateLimitExceeded",
+  "quotaExceeded",
+  "dailyLimitExceeded",
+]);
 
 export type GoogleHttpErrorClass =
   | "timeout"
@@ -63,12 +79,14 @@ export interface GoogleHttpResponse {
   readonly status: number;
   readonly ok: boolean;
   readonly bodyText: string;
+  /** Pause Google asked for; undefined when the header is absent, past or invalid. */
+  readonly retryAfterMs: number | undefined;
 }
 
 function combineSignals(
   timeoutMs: number,
   upstream: AbortSignal | undefined,
-): { signal: AbortSignal; cleanup: () => void } {
+): { signal: AbortSignal; abort: () => void; cleanup: () => void } {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -96,6 +114,7 @@ function combineSignals(
 
   return {
     signal: controller.signal,
+    abort: () => controller.abort(),
     cleanup: () => {
       clearTimeout(timer);
       if (upstream) upstream.removeEventListener("abort", onUpstream);
@@ -177,6 +196,25 @@ function mapAbortReason(reason: unknown): GoogleHttpError {
   return new GoogleHttpError("abort", "Google HTTP aborted", { cause: reason });
 }
 
+/** Machine-readable `errors[].reason` values; anything that looks like prose is dropped. */
+function errorReasons(errors: unknown): string[] {
+  if (!Array.isArray(errors)) return [];
+  return errors
+    .map((entry: unknown) =>
+      entry !== null && typeof entry === "object" && "reason" in entry ? entry.reason : undefined,
+    )
+    .filter((reason): reason is string => typeof reason === "string" && /^\w{1,64}$/.test(reason));
+}
+
+/** Retry-After in ms (seconds or HTTP date), capped; undefined when absent, past or invalid. */
+function parseRetryAfterMs(header: string | null): number | undefined {
+  const value = header?.trim() ?? "";
+  let delayMs = Number.NaN;
+  if (/^\d+$/.test(value)) delayMs = Number(value) * 1000;
+  else if (/^[A-Z][a-z]{2}, [\w: ]+ GMT$/.test(value)) delayMs = Date.parse(value) - Date.now();
+  return delayMs > 0 ? Math.min(delayMs, GOOGLE_MAX_BACKOFF_MS) : undefined;
+}
+
 /**
  * Parse a bounded OAuth/API error body into a code string only.
  * Never returns raw body text for logging/storage.
@@ -190,6 +228,9 @@ export function parseGoogleApiErrorCode(bodyText: string): string | undefined {
     if (typeof rec["error"] === "string") return rec["error"];
     const errObj = rec["error"];
     if (errObj !== null && typeof errObj === "object") {
+      const reasons = errorReasons((errObj as Record<string, unknown>)["errors"]);
+      const reason = reasons.find((r) => RATE_LIMIT_REASONS.has(r)) ?? reasons[0];
+      if (reason !== undefined) return reason;
       const status = (errObj as Record<string, unknown>)["status"];
       if (typeof status === "string") return status;
       const message = (errObj as Record<string, unknown>)["message"];
@@ -201,15 +242,21 @@ export function parseGoogleApiErrorCode(bodyText: string): string | undefined {
   return undefined;
 }
 
+/** Whether Google is asking for fewer requests: any 429, or a 403 that names a quota. */
+export function isGoogleRateLimit(status: number, apiErrorCode: string | undefined): boolean {
+  if (status === 429) return true;
+  return status === 403 && apiErrorCode !== undefined && RATE_LIMIT_REASONS.has(apiErrorCode);
+}
+
 function classifyHttpStatus(status: number, apiErrorCode: string | undefined): GoogleHttpError {
-  if (status === 401 || status === 403) {
-    return new GoogleHttpError("auth", `Google HTTP auth failure (${status})`, {
+  if (isGoogleRateLimit(status, apiErrorCode)) {
+    return new GoogleHttpError("rate-limit", `Google HTTP rate limited (${status})`, {
       status,
       apiErrorCode,
     });
   }
-  if (status === 429) {
-    return new GoogleHttpError("rate-limit", "Google HTTP rate limited (429)", {
+  if (status === 401 || status === 403) {
+    return new GoogleHttpError("auth", `Google HTTP auth failure (${status})`, {
       status,
       apiErrorCode,
     });
@@ -234,30 +281,44 @@ function classifyHttpStatus(status: number, apiErrorCode: string | undefined): G
 export async function googleHttpRequest(req: GoogleHttpRequest): Promise<GoogleHttpResponse> {
   const timeoutMs = req.timeoutMs ?? GOOGLE_HTTP_REQUEST_TIMEOUT_MS;
   const bodyLimit = req.bodyLimitBytes ?? GOOGLE_HTTP_BODY_LIMIT_BYTES;
-  const { signal, cleanup } = combineSignals(timeoutMs, req.signal);
+  const { signal, abort, cleanup } = combineSignals(timeoutMs, req.signal);
 
   try {
-    let res: Response;
-    try {
-      const init: RequestInit = { method: req.method ?? "GET", signal };
-      if (req.headers !== undefined) init.headers = req.headers;
-      if (req.body !== undefined) init.body = req.body;
-      res = await fetch(req.url, init);
-    } catch (err) {
-      if (err instanceof GoogleHttpError) throw err;
-      if (signal.aborted) throw mapAbortReason(signal.reason ?? err);
-      if (err instanceof Error && err.name === "AbortError") {
-        throw mapAbortReason(err);
-      }
-      throw new GoogleHttpError(
-        "network",
-        err instanceof Error ? err.message : "Google HTTP network failure",
-        { cause: err },
-      );
-    }
-
+    // net.fetch is handed no work after the deadline or an abort.
+    if (signal.aborted) throw mapAbortReason(signal.reason);
+    const init: RequestInit = {
+      method: req.method ?? "GET",
+      signal,
+      // Keep calendar data out of the on-disk HTTP cache, and cookies out of the request.
+      cache: "no-store",
+      credentials: "omit",
+      headers: { "User-Agent": USER_AGENT, ...req.headers },
+    };
+    if (req.body !== undefined) init.body = req.body;
+    const res = await net.fetch(req.url, init);
     const bodyText = await readBodyBounded(res, bodyLimit, signal);
-    return { status: res.status, ok: res.ok, bodyText };
+    return {
+      status: res.status,
+      ok: res.ok,
+      bodyText,
+      retryAfterMs: parseRetryAfterMs(res.headers.get("Retry-After")),
+    };
+  } catch (err) {
+    if (err instanceof GoogleHttpError) {
+      // Cancelling an oversized body leaves Electron's request open; aborting ends it.
+      abort();
+      throw err;
+    }
+    // A cut-off body ends with a stream error; the signal still holds the real reason.
+    if (signal.aborted) throw mapAbortReason(signal.reason ?? err);
+    if (err instanceof Error && err.name === "AbortError") {
+      throw mapAbortReason(err);
+    }
+    throw new GoogleHttpError(
+      "network",
+      err instanceof Error ? err.message : "Google HTTP network failure",
+      { cause: err },
+    );
   } finally {
     cleanup();
   }
