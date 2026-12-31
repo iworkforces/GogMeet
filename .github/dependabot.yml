@@ -1,12 +1,22 @@
 version: 2
+# target-branch applies to version updates only. Security updates always go to the
+# default branch, and the options below, such as ignore, do not apply to them.
 updates:
-  - package-ecosystem: npm
+  - package-ecosystem: bun
     directory: "/"
+    target-branch: develop
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # A new Electron major changes the system requirements and removes APIs, so
+      # it is updated by hand.
+      - dependency-name: electron
+        update-types:
+          - "version-update:semver-major"
   - package-ecosystem: github-actions
     directory: "/"
+    target-branch: develop
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
