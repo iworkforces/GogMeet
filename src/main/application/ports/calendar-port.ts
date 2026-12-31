@@ -1,3 +1,4 @@
+import type { CalendarRefreshReason } from "../../../domain/entities/calendar-publication.js";
 import type {
   CalendarPermission,
   CalendarResult,
@@ -8,7 +9,7 @@ import type {
  */
 export interface CalendarPort {
   /** Fetch events; `signal` cancels provider work (coordinator / poll budget). */
-  getEvents(signal: AbortSignal): Promise<CalendarResult>;
+  getEvents(signal: AbortSignal, reason?: CalendarRefreshReason): Promise<CalendarResult>;
   getPermissionStatus(): Promise<CalendarPermission>;
   requestPermission(): Promise<CalendarPermission>;
   /** Optional change watch (EventKit sidecar). No-op providers omit this. */

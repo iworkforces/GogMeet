@@ -1,4 +1,5 @@
 import type { CalendarPermission, CalendarResult } from "../../domain/entities/calendar-result.js";
+import type { CalendarRefreshReason } from "../../domain/entities/calendar-publication.js";
 
 /** Stable provider ids used by the factory and (later) settings. */
 export type CalendarProviderId =
@@ -11,12 +12,16 @@ export type CalendarProviderId =
 export interface CalendarProvider {
   readonly id: CalendarProviderId;
   /** Fetch events; `signal` cancels transport (Swift helper / Google HTTP). */
-  getEvents(signal: AbortSignal): Promise<CalendarResult>;
+  getEvents(signal: AbortSignal, reason?: CalendarRefreshReason): Promise<CalendarResult>;
   getPermissionStatus(): Promise<CalendarPermission>;
   requestPermission(): Promise<CalendarPermission>;
   /** Optional change watch (EventKit sidecar). No-op providers omit this. */
   startWatch?(onChange: () => void): void;
   stopWatch?(): void;
+  /**
+   * Sign out and delete what was stored. Signed out even when it rejects, which it does with a
+   * short message for the user when something could not be deleted.
+   */
   disconnect?(): Promise<void>;
   /** Background prep (Swift compile, token soft-refresh). */
   warmup?(): Promise<void>;
