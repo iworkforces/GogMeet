@@ -22,7 +22,10 @@ vi.mock("electron", () => ({
     getAppPath: vi.fn().mockReturnValue(MOCK_APP_PATH),
   },
   commandLine: { appendSwitch: vi.fn() },
-  ipcMain: {
+  // Google HTTP goes through Electron's net. Forward to the global fetch so suites can stub one name.
+  net: {
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init),
+  },  ipcMain: {
     handle: vi.fn(),
     on: vi.fn(),
     off: vi.fn(),
