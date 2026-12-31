@@ -6,7 +6,7 @@ Builds Electron `MenuItemConstructorOptions[]` for the tray icon. Pure builder �
 
 | File              | Role                                                                         |
 | ----------------- | ---------------------------------------------------------------------------- |
-| `meeting-menu.ts` | `buildMeetingMenuTemplate`, `buildCalendarTrayMenuTemplate`, `formatOfflineCacheAgeLabel`, `MenuCallbacks` |
+| `meeting-menu.ts` | `buildMeetingMenuTemplate`, `buildCalendarTrayMenuTemplate`, `buildCheckingTrayMenuTemplate`, `formatOfflineCacheAgeLabel`, `MenuCallbacks` |
 
 ## CONTRACT
 
@@ -42,6 +42,11 @@ Builds Electron `MenuItemConstructorOptions[]` for the tray icon. Pure builder �
 - **`phase === "limited"`:** disabled **“Auto-open paused — calendar incomplete”**, then the limited warning / `lastError`. On Darwin only, follow with disabled positive-count diagnostic rows (skipped records, malformed records, unexpected field count, invalid dates, missing IDs, duplicates). Google partials remain generic beyond the pause line.
 - **`offline`:** `formatOfflineCacheAgeLabel(cacheAgeMs)` plus **“Auto-open paused — offline cache”** when events present.
 - Same completed-today history rules as `buildMeetingMenuTemplate` when the preference is on.
+- On Darwin `permission === "denied"` shows the denied rows even before a poll has a status.
+
+### `buildCheckingTrayMenuTemplate(callbacks)`
+
+- “Checking your calendar…” plus the footer. `tray.ts` uses it until something is known: on Darwin while permission is `not-determined` without an error, elsewhere until the first status event.
 
 ## CONSUMERS
 
@@ -53,10 +58,12 @@ Builds Electron `MenuItemConstructorOptions[]` for the tray icon. Pure builder �
 | Updater label listener                                     | `forceTrayMenuRefresh()`                                                        | Menu signature omits the updater label, so this path stays synchronous             |
 | User Refresh / Retry / Connect-granted                    | `forcePoll({ reason: "user" })` then `requestTrayRebuild(win, { force: true })` | Immediate re-fetch (no 10s poll coalesce); force clears the menu signature        |
 | Disconnect                                                 | `requestTrayRebuild(win, { force: true })` after `disconnect()`                 | Clears `cachedMeetings`. Does not poll                                              |
-| Display-horizon ticks / completed-history toggle           | `forceTrayMenuRefresh()`                                                        | **Sync** force rebuild (wall-clock membership must update before next paint/popup) |
+| Display-horizon ticks                                      | `requestTrayRebuild(win)`                                                       | Not forced: most ticks change only the popover, and a new menu can close an open one |
+| Age of offline data                                        | `requestTrayRebuild(win)` from a timer in `tray.ts`                             | Runs at each whole minute of the age while offline data is shown                   |
+| Completed-history toggle                                   | `forceTrayMenuRefresh()`                                                        | **Sync** force rebuild                                                             |
 | Windows left-click                                         | sync `refreshContextMenu` + `popUpContextMenu`                                  | Soft `forcePoll({ reason: "auto" })` in parallel                                   |
 
-Menu signature (`trayMenuSignature`) includes `showTomorrowMeetings`, wall-clock **upcoming** membership, `showCompletedTodayMeetings`, and all six Darwin aggregate counts. A changed count rebuilds the native menu; an equal aggregate summary skips a non-forced rebuild. Tray installs with `setContextMenu()` before first activation. On Darwin, cached meetings while permission is still `not-determined` render as `granted` (`ready` or `empty`). Do not copy that onto Windows. A status update with null `events` must not replace `cachedMeetings`.
+Menu signature (`trayMenuSignature`) includes `showTomorrowMeetings`, wall-clock **upcoming** and **in-progress** membership, the local day, the formatted “last synced” label, the checking state, `showCompletedTodayMeetings`, and all six Darwin aggregate counts. Whatever else the menu shows has to be added here, or it goes stale. A changed count rebuilds the native menu; an equal aggregate summary skips a non-forced rebuild. Tray installs with `setContextMenu()` before first activation. On Darwin, cached meetings while permission is still `not-determined` render as `granted` (`ready` or `empty`). Do not copy that onto Windows. A status update with null `events` must not replace `cachedMeetings`.
 
 ## Verification boundary
 
