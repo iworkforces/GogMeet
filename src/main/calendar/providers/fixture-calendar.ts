@@ -19,9 +19,10 @@ import type { MeetingEvent } from "../../../domain/entities/meeting-event.js";
 import { asEventId, asIsoUtc, asMeetUrl } from "../../../domain/entities/brand.js";
 import { isObjectRecord } from "../../../domain/entities/type-guards.js";
 import { formatAppError } from "../../../domain/entities/errors.js";
+import { calendarLog } from "../../utils/log.js";
 import type { CalendarProvider } from "../provider.js";
 
-function mapFixtureEvent(raw: unknown, index: number): MeetingEvent | null {
+function mapFixtureEvent(raw: unknown): MeetingEvent | null {
   if (!isObjectRecord(raw)) return null;
 
   const idRaw = raw["id"];
@@ -40,7 +41,7 @@ function mapFixtureEvent(raw: unknown, index: number): MeetingEvent | null {
   const start = asIsoUtc(startRaw);
   const end = asIsoUtc(endRaw);
   if (!id.ok || !start.ok || !end.ok) {
-    console.warn(`[calendar:fixture] Skipping event[${index}]: invalid brand fields`);
+    calendarLog.warn("fixture-event-invalid");
     return null;
   }
 
@@ -94,8 +95,8 @@ function parseFixturePayload(raw: string): MeetingEvent[] {
   }
 
   const events: MeetingEvent[] = [];
-  for (let i = 0; i < list.length; i++) {
-    const mapped = mapFixtureEvent(list[i], i);
+  for (const item of list) {
+    const mapped = mapFixtureEvent(item);
     if (mapped !== null) events.push(mapped);
   }
   return events;
@@ -112,6 +113,7 @@ export function createFixtureCalendarProvider(filePath: string): CalendarProvide
       try {
         const raw = await readFile(filePath, "utf-8");
         const events = parseFixturePayload(raw);
+        calendarLog.working("events");
         return {
           kind: "ok",
           source: "live",
@@ -121,7 +123,7 @@ export function createFixtureCalendarProvider(filePath: string): CalendarProvide
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        console.error("[calendar:fixture] getEvents failed:", message);
+        calendarLog.failing("events", { error: err });
         return {
           kind: "err",
           error: formatAppError({

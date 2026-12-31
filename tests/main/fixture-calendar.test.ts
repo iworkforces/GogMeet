@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { captureLog } from "../helpers/main-log.js";
 
 const { appState } = vi.hoisted(() => ({
   appState: { isPackaged: false },
@@ -133,7 +134,7 @@ describe("fixture calendar provider", () => {
       ]),
       "utf-8",
     );
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lines = captureLog();
     const result = await createFixtureCalendarProvider(fixturePath).getEvents(
       new AbortController().signal,
     );
@@ -145,12 +146,12 @@ describe("fixture calendar provider", () => {
       expect(result.events[0]?.userEmail).toBe("a@b.com");
       expect(result.events[0]?.description).toBe("notes");
     }
-    warn.mockRestore();
+    expect(new Set(lines)).toEqual(new Set(["[warn] (calendar) fixture-event-invalid"]));
   });
 
   it("returns err for invalid JSON and wrong shape", async () => {
     await writeFile(fixturePath, "{not json", "utf-8");
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
     const r1 = await createFixtureCalendarProvider(fixturePath).getEvents(
       new AbortController().signal,
     );
@@ -161,7 +162,10 @@ describe("fixture calendar provider", () => {
       new AbortController().signal,
     );
     expect(r2.kind).toBe("err");
-    err.mockRestore();
+    expect(lines.filter((line) => line.startsWith("[warn]"))).toEqual([
+      '[warn] (calendar) events-failed error=Error message="is not valid JSON"',
+      "[warn] (calendar) events-failed error=Error message=[redacted]",
+    ]);
   });
 });
 
