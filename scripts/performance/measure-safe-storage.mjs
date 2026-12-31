@@ -5,20 +5,23 @@
  * Usage: bun run perf:safe-storage -- --output-dir <dir>
  * Optional: GOGMEET_APP_PATH=/path/to/packaged/binary (Windows x64 host only for native)
  */
-import { join } from "node:path";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { isMainScript } from "../entrypoint.mjs";
 import {
-  percentile,
-  coefficientOfVariation,
-  writeReceiptJson,
-  exitCodeFromProbeResult,
-  exitCodeForNativeOutcome,
+  blocked,
+  protocolFailure,
+  receiptOutcome,
+  rejectedByThreshold,
+  resolveOutputDir,
+  retained,
+  summarizeDurations,
+  writeOutcomeReceipt,
 } from "./helpers/stats.mjs";
-import {
-  createProbeUserDataDir,
-  cleanupProbeUserDataDir,
-  launchPackagedProbe,
-} from "./helpers/packaged-probe.mjs";
+import { readTraceRows, runProbe } from "./helpers/packaged-probe.mjs";
+
+/** One store call each, named as in `PERF_TRACE_STORAGE_PHASES` of the app. */
+const STORAGE_OPERATIONS = ["auth-save", "auth-load", "cache-save", "cache-load"];
+const MIN_CYCLES = 10;
 
 export function classifyStorageFailure(opts) {
   const { fileExists, encryptionAvailable, decryptThrows, payloadValid } = opts;
@@ -35,64 +38,72 @@ export function assertNeverUnlinksOnTemporary(result) {
   return result.unlink === false && result.preservedCiphertext === true;
 }
 
+/** Durations by operation. A row that covers several store calls says nothing about any of them. */
 export function parseSafeStorageTrace(jsonlText) {
-  const lines = String(jsonlText)
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const durations = [];
-  let hasTerminal = false;
-  for (const line of lines) {
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      return { ok: false, reason: "malformed-jsonl" };
-    }
-    if (row.operation === "probe-terminal") {
-      hasTerminal = true;
-      continue;
-    }
-    if (row.operation === "safe-storage" && Number.isFinite(row.durationMs)) {
-      durations.push(row.durationMs);
-    }
+  const trace = readTraceRows(jsonlText);
+  if (!trace.ok) return trace;
+  const durations = Object.fromEntries(STORAGE_OPERATIONS.map((name) => [name, []]));
+  for (const { operation, phase, durationMs } of trace.rows) {
+    if (operation !== "safe-storage") continue;
+    if (phase === undefined) return protocolFailure("combined-storage-trace");
+    if (!STORAGE_OPERATIONS.includes(phase)) return protocolFailure("unknown-storage-operation");
+    if (Number.isFinite(durationMs)) durations[phase].push(durationMs);
   }
-  if (!hasTerminal) return { ok: false, reason: "missing-terminal" };
-  if (durations.length < 10) return { ok: false, reason: "insufficient-cycles" };
+  const withFewerThan = (count) =>
+    STORAGE_OPERATIONS.filter((name) => durations[name].length < count).join(",");
+  const missing = withFewerThan(1);
+  if (missing) return protocolFailure(`missing-storage-operation:${missing}`);
+  const short = withFewerThan(MIN_CYCLES);
+  if (short) return protocolFailure(`insufficient-cycles:${short}`);
   return { ok: true, durations };
 }
 
+/** The limits for the samples of one operation. */
 export function evaluateSafeStorageRetained(durations) {
-  const sorted = [...durations].sort((a, b) => a - b);
-  const p95 = percentile(sorted, 95);
-  const cv = coefficientOfVariation(durations);
+  const { p95, coefficientOfVariation: cv } = summarizeDurations(durations);
   const slow = durations.filter((d) => d >= 10).length;
-  if ((p95 ?? 0) < 10) return { ok: false, reason: "p95-below-10ms" };
-  if (slow < 5) return { ok: false, reason: "slow-cycle-count" };
-  if (typeof cv === "number" && cv >= 0.1) return { ok: false, reason: "cv" };
-  return { ok: true, p95, cv };
+  if ((p95 ?? 0) < 10) return rejectedByThreshold("p95-below-10ms");
+  if (slow < 5) return rejectedByThreshold("slow-cycle-count");
+  if (typeof cv === "number" && cv >= 0.1) return rejectedByThreshold("cv");
+  return retained("thresholds-met");
 }
 
-function parseArgs(argv) {
-  let outputDir = join(
-    process.cwd(),
-    ".omo/evidence/gogmeet-performance-stability-hardening/task-10-safe-storage",
-  );
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--output-dir" && argv[i + 1]) {
-      outputDir = argv[i + 1];
-      i++;
-    }
+/** Judge each operation by itself. The outcome names those that met the limits. */
+export function judgeStorageOperations(durations) {
+  const operations = {};
+  const met = [];
+  for (const name of STORAGE_OPERATIONS) {
+    const { sampleCount, p50, p95, coefficientOfVariation: cv } = summarizeDurations(
+      durations[name],
+    );
+    const outcome = evaluateSafeStorageRetained(durations[name]);
+    if (outcome.ok) met.push(name);
+    const { status, reason } = receiptOutcome(outcome);
+    operations[name] = { sampleCount, p50, p95, cv, status, reason };
   }
-  return { outputDir };
+  const outcome =
+    met.length > 0
+      ? retained(`thresholds-met:${met.join(",")}`)
+      : rejectedByThreshold("no-operation-meets-threshold");
+  return { outcome, operations };
 }
 
 async function main() {
-  const { outputDir } = parseArgs(process.argv.slice(2));
-  mkdirSync(outputDir, { recursive: true });
+  const outputDir = resolveOutputDir(
+    process.argv.slice(2),
+    "gogmeet-performance-stability-hardening/task-10-safe-storage",
+  );
   const appPath = process.env["GOGMEET_APP_PATH"];
   const hostPlatform = process.platform;
   const hostArch = process.arch;
+  const artifactArch = process.env["GOGMEET_ARTIFACT_ARCH"] ?? hostArch;
+  const conclude = (outcome, details) =>
+    writeOutcomeReceipt(outputDir, "safe-storage", outcome, {
+      hostPlatform,
+      hostArch,
+      artifactArch,
+      ...details,
+    });
 
   // Characterization: temporary unavailability never unlinks.
   const temporaryCases = [
@@ -109,123 +120,35 @@ async function main() {
       payloadValid: true,
     }),
   ];
-  for (const c of temporaryCases) {
-    if (!assertNeverUnlinksOnTemporary(c)) {
-      writeReceiptJson(outputDir, {
-        experiment: "safe-storage",
-        status: "rejected",
-        reason: "unlink-on-temporary",
-        productChange: "none",
-        nativeExecuted: false,
-      });
-      return 0;
-    }
+  if (!temporaryCases.every(assertNeverUnlinksOnTemporary)) {
+    return conclude(protocolFailure("unlink-on-temporary"), { nativeExecuted: false });
   }
 
   if (hostPlatform !== "win32") {
-    writeReceiptJson(outputDir, {
-      experiment: "safe-storage",
-      status: "blocked",
-      reason: "native-runner-unavailable",
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch: hostArch,
-      nativeExecuted: false,
-      detail: "Windows-only native probe",
-    });
-    return 0;
+    return conclude(blocked("native-runner-unavailable"), { detail: "Windows-only native probe" });
   }
 
   // Cross-built arm64 on x64 host is blocked.
-  const artifactArch = process.env["GOGMEET_ARTIFACT_ARCH"] ?? hostArch;
   if (artifactArch !== hostArch) {
-    writeReceiptJson(outputDir, {
-      experiment: "safe-storage",
-      status: "blocked",
-      reason: "native-runner-unavailable",
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch,
-      nativeExecuted: false,
-      detail: "host/artifact arch mismatch",
-    });
-    return 0;
+    return conclude(blocked("native-runner-unavailable"), { detail: "host/artifact arch mismatch" });
   }
 
-  if (!appPath || !existsSync(appPath)) {
-    writeReceiptJson(outputDir, {
-      experiment: "safe-storage",
-      status: "blocked",
-      reason: "native-runner-unavailable",
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch,
-      nativeExecuted: false,
-    });
-    return 0;
-  }
+  if (!appPath || !existsSync(appPath)) return conclude(blocked("native-runner-unavailable"));
 
-  const userDataDir = createProbeUserDataDir();
-  try {
-    const result = await launchPackagedProbe({
-      electronPath: appPath,
-      mode: "safe-storage",
-      userDataDir,
-      outputDir,
-      timeoutMs: 90_000,
-    });
-    if (result.status !== "ok" || !result.tracePath) {
-      const status = result.status === "blocked" ? "blocked" : "rejected";
-      writeReceiptJson(outputDir, {
-        experiment: "safe-storage",
-        status,
-        reason: result.status,
-        productChange: "none",
-        hostPlatform,
-        hostArch,
-        artifactArch,
-        nativeExecuted: result.status !== "blocked",
-      });
-      return exitCodeFromProbeResult(result, status, result.status);
-    }
-    const parsed = parseSafeStorageTrace(readFileSync(result.tracePath, "utf8"));
-    if (!parsed.ok) {
-      writeReceiptJson(outputDir, {
-        experiment: "safe-storage",
-        status: "rejected",
-        reason: parsed.reason,
-        productChange: "none",
-        nativeExecuted: true,
-        hostPlatform,
-        hostArch,
-        artifactArch,
-      });
-      return exitCodeForNativeOutcome(parsed.reason);
-    }
-    const retained = evaluateSafeStorageRetained(parsed.durations);
-    writeReceiptJson(outputDir, {
-      experiment: "safe-storage",
-      status: retained.ok ? "retained" : "rejected",
-      reason: retained.ok ? "thresholds-met" : retained.reason,
-      productChange: "none",
-      hostPlatform,
-      hostArch,
-      artifactArch,
-      nativeExecuted: true,
-      cycleCount: parsed.durations.length,
-      p95: retained.p95 ?? percentile([...parsed.durations].sort((a, b) => a - b), 95),
-      cv: retained.cv ?? coefficientOfVariation(parsed.durations),
-    });
-    return 0;
-  } finally {
-    cleanupProbeUserDataDir(userDataDir);
-  }
+  const parsed = await runProbe({
+    electronPath: appPath,
+    mode: "safe-storage",
+    outputDir,
+    timeoutMs: 90_000,
+    parse: parseSafeStorageTrace,
+  });
+  if (!parsed.ok) return conclude(parsed);
+
+  const { outcome, operations } = judgeStorageOperations(parsed.durations);
+  return conclude(outcome, { operations });
 }
 
-if (process.argv[1]?.endsWith("measure-safe-storage.mjs")) {
+if (isMainScript(import.meta.url)) {
   main()
     .then((code) => process.exit(typeof code === "number" ? code : 0))
     .catch((err) => {
