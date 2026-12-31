@@ -13,17 +13,25 @@ import { fileURLToPath } from "node:url";
 
 import type { EventId } from "../domain/entities/brand.js";
 import type { MeetingEvent } from "../domain/entities/meeting-event.js";
-import type { CalendarUiState } from "../domain/entities/calendar-ui-state.js";
+import {
+  defaultCalendarUiState,
+  type CalendarUiState,
+} from "../domain/entities/calendar-ui-state.js";
 import { createSettingsWindow } from "./windows/settings-window.js";
 import { getLastCalendarStatus } from "./facades/calendar-status.js";
-import { formatRemainingTime } from "../domain/services/time.js";
+import { formatRemainingTime, startOfDay } from "../domain/services/time.js";
 import { eventListSignature } from "../domain/services/event-signature.js";
-import { filterUpcomingMeetings } from "../domain/services/meeting-time.js";
-import { buildCalendarTrayMenuTemplate } from "./menu/meeting-menu.js";
+import { filterUpcomingMeetings, isMeetingInProgress } from "../domain/services/meeting-time.js";
+import {
+  buildCalendarTrayMenuTemplate,
+  buildCheckingTrayMenuTemplate,
+  formatOfflineCacheAgeLabel,
+} from "./menu/meeting-menu.js";
 import { mainBus } from "./events.js";
 import { showAbout } from "./windows/about-window.js";
 import { isDarwin } from "./platform/os.js";
 import { isPerfTraceEnabled, perfTrace } from "./utils/performance-trace.js";
+import { calendarLog, mainLog } from "./utils/log.js";
 import {
   checkForUpdatesManual,
   getUpdaterMenuPresentation,
@@ -35,6 +43,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let tray: Tray | null = null;
 let cachedMeetings: MeetingEvent[] | null = null;
 let cachedUi: CalendarUiState | null = null;
+/** When `cachedUi` arrived. Its offline age counts on from here. */
+let cachedUiAtMs = 0;
+/** Next change of the offline "last synced" text. */
+let cacheAgeTimer: ReturnType<typeof setTimeout> | null = null;
 let themeListener: (() => void) | null = null;
 let meetingsListener: ((events: MeetingEvent[]) => void) | null = null;
 let statusListener: ((status: CalendarUiState) => void) | null = null;
@@ -87,10 +99,16 @@ function menuCallbacks(mainWindow: BrowserWindow, graph: AppGraph) {
       });
     },
     onDisconnectGoogle: () => {
-      void graph.calendar.disconnect().then(() => {
-        cachedMeetings = null;
-        requestTrayRebuild(mainWindow, { force: true });
-      });
+      void graph.calendar
+        .disconnect()
+        .catch((err: unknown) => {
+          // The menu shows it too: the calendar status holds the same text.
+          calendarLog.error("disconnect-failed", { error: err });
+        })
+        .then(() => {
+          cachedMeetings = null;
+          requestTrayRebuild(mainWindow, { force: true });
+        });
     },
     onRetryPoll: () => {
       userForcePollAndRebuild(mainWindow, graph);
@@ -108,12 +126,51 @@ function menuCallbacks(mainWindow: BrowserWindow, graph: AppGraph) {
   };
 }
 
+/** The last status, with the age of its offline data brought up to now. */
+function currentUi(graph: AppGraph): CalendarUiState {
+  const ui = cachedUi ?? graph.calendar.getUiState();
+  if (ui.cacheAgeMs === null) return ui;
+  return { ...ui, cacheAgeMs: ui.cacheAgeMs + Date.now() - cachedUiAtMs };
+}
+
+/**
+ * Nothing is known yet. On macOS that lasts while access is undecided, because GogMeet is asking
+ * for it then. Elsewhere it ends with the first status, which may say that nobody has signed in.
+ */
+function isCheckingCalendar(ui: CalendarUiState): boolean {
+  if (ui.permission !== "not-determined" || (cachedMeetings ?? ui.events) !== null) return false;
+  return isDarwin()
+    ? ui.phase !== "error"
+    : cachedUi === null && ui.phase === "disconnected" && ui.lastError === null;
+}
+
+function clearCacheAgeTimer(): void {
+  if (cacheAgeTimer === null) return;
+  clearTimeout(cacheAgeTimer);
+  cacheAgeTimer = null;
+}
+
+/** The text changes on whole minutes of the age, and polls are further apart than that. */
+function armCacheAgeTimer(mainWindow: BrowserWindow, cacheAgeMs: number | null): void {
+  clearCacheAgeTimer();
+  if (cacheAgeMs === null) return;
+  cacheAgeTimer = setTimeout(
+    () => {
+      requestTrayRebuild(mainWindow);
+    },
+    60_000 - (cacheAgeMs % 60_000),
+  );
+}
+
 function buildContextMenuTemplate(mainWindow: BrowserWindow): MenuItemConstructorOptions[] {
   const graph = trayGraph;
   if (!graph) {
     return [{ label: "Loading…", enabled: false }];
   }
-  const ui = cachedUi ?? graph.calendar.getUiState();
+  const ui = currentUi(graph);
+  if (isCheckingCalendar(ui)) {
+    return buildCheckingTrayMenuTemplate(menuCallbacks(mainWindow, graph));
+  }
   const events = cachedMeetings ?? ui.events ?? [];
 
   const snapshot: CalendarUiState = {
@@ -152,8 +209,8 @@ function buildContextMenuTemplate(mainWindow: BrowserWindow): MenuItemConstructo
 }
 
 /**
- * Coalesce bursty list+status updates into a single rebuild on the next microtask.
- * Exported for tests.
+ * Coalesce bursty updates into a single rebuild on the next microtask. Without `force` the menu
+ * is replaced only when its signature has changed.
  */
 export function requestTrayRebuild(mainWindow: BrowserWindow, options?: { force?: boolean }): void {
   lastRebuildWindow = mainWindow;
@@ -179,14 +236,16 @@ export function trayMenuSignature(
   statusCode: string | null,
   nowMs: number = Date.now(),
   showCompletedToday: boolean = false,
+  checking: boolean = false,
 ): string {
   const list = events ?? [];
   const eventSig = eventListSignature(list);
   // Upcoming membership is wall-clock dependent: ended meetings must invalidate the menu
   // even when the raw calendar payload (and content signature) is unchanged.
-  const upcomingSig = eventListSignature(
-    filterUpcomingMeetings(list, nowMs, { excludeAllDay: true }),
-  );
+  const upcoming = filterUpcomingMeetings(list, nowMs, { excludeAllDay: true });
+  const upcomingSig = eventListSignature(upcoming);
+  // A meeting that starts gets another label and becomes the join target.
+  const inProgressSig = eventListSignature(upcoming.filter((e) => isMeetingInProgress(e, nowMs)));
   const diagnosticsSignature =
     ui.darwinPartialRefreshDiagnostics === null
       ? "none"
@@ -212,25 +271,19 @@ export function trayMenuSignature(
     statusCode ?? "",
     eventSig,
     upcomingSig,
+    inProgressSig,
+    // The Today and Tomorrow headings move at local midnight.
+    startOfDay(new Date(nowMs)).getTime(),
+    ui.offline ? formatOfflineCacheAgeLabel(ui.cacheAgeMs) : "",
+    // The first answer can equal the state before it.
+    checking ? "1" : "0",
   ].join("|");
 }
 
 function refreshContextMenu(mainWindow: BrowserWindow, options?: { force?: boolean }): void {
   const graph = trayGraph;
-  const ui: CalendarUiState =
-    cachedUi ??
-    graph?.calendar.getUiState() ??
-    ({
-      permission: "not-determined",
-      phase: "disconnected",
-      lastError: null,
-      accountEmail: null,
-      events: null,
-      offline: false,
-      oauthConfigured: false,
-      darwinPartialRefreshDiagnostics: null,
-      cacheAgeMs: null,
-    } satisfies CalendarUiState);
+  const ui = graph ? currentUi(graph) : defaultCalendarUiState();
+  armCacheAgeTimer(mainWindow, ui.cacheAgeMs);
   const events = cachedMeetings ?? ui.events ?? [];
   const showTomorrow = graph?.settings.get().showTomorrowMeetings ?? true;
   const showCompletedToday = graph?.settings.get().showCompletedTodayMeetings ?? false;
@@ -245,6 +298,7 @@ function refreshContextMenu(mainWindow: BrowserWindow, options?: { force?: boole
     statusCode,
     Date.now(),
     showCompletedToday,
+    isCheckingCalendar(ui),
   );
   if (options?.force !== true && signature === lastMenuSignature && lastContextMenu !== null) {
     if (isPerfTraceEnabled()) {
@@ -285,7 +339,7 @@ function buildDarwinIcon(isDark: boolean): Electron.NativeImage {
   const icon1x = nativeImage.createFromPath(path.join(dir, `tray-icon-${suffix}.png`));
   const icon2x = nativeImage.createFromPath(path.join(dir, `tray-icon-${suffix}@2x.png`));
   if (icon1x.isEmpty() || icon2x.isEmpty()) {
-    console.error("[tray] Failed to load macOS tray icon images");
+    mainLog.error("tray-icon-missing");
     return nativeImage.createEmpty();
   }
   const icon = nativeImage.createEmpty();
@@ -314,7 +368,7 @@ function buildWindowsIcon(isDark: boolean): Electron.NativeImage {
   // Fallback: resize existing macOS tray assets
   const fallback = nativeImage.createFromPath(path.join(dir, `tray-icon-${suffix}@2x.png`));
   if (fallback.isEmpty()) {
-    console.error("[tray] Failed to load Windows tray icon images");
+    mainLog.error("tray-icon-missing");
     return nativeImage.createEmpty();
   }
   return fallback.resize({ width: 16, height: 16 });
@@ -382,6 +436,7 @@ export function buildWindowsTrayTooltip(
 
 export function setupTray(mainWindow: BrowserWindow, graph: AppGraph): void {
   trayGraph = graph;
+  cachedUiAtMs = Date.now();
   // IMPORTANT: use nativeImage.createFromPath() — it understands asar virtual paths.
   // fs.readFileSync() does NOT resolve asar paths in the main process and will throw,
   // which silently prevents the tray from ever being created.
@@ -410,6 +465,7 @@ export function setupTray(mainWindow: BrowserWindow, graph: AppGraph): void {
   if (!statusListener) {
     statusListener = (status: CalendarUiState): void => {
       cachedUi = status;
+      cachedUiAtMs = Date.now();
       if (status.events) {
         cachedMeetings = status.events;
       }
@@ -447,12 +503,12 @@ export function setupTray(mainWindow: BrowserWindow, graph: AppGraph): void {
 }
 
 /**
- * Force a tray menu rebuild with current wall clock (e.g. display-horizon tick).
- * Safe no-op when tray is not set up.
+ * Rebuild the tray menu at once, whatever its signature says (updater label, completed-meetings
+ * toggle). Replacing an open menu can close it, so clock-driven callers use
+ * {@link requestTrayRebuild} instead. Safe no-op when tray is not set up.
  */
 export function forceTrayMenuRefresh(): void {
   if (!tray || !lastRebuildWindow) return;
-  // Sync rebuild: horizon ticks need the installed menu updated immediately.
   refreshContextMenu(lastRebuildWindow, { force: true });
 }
 
@@ -477,6 +533,7 @@ export function destroyTray(): void {
   lastToolTip = null;
   lastContextMenu = null;
   lastMenuSignature = null;
+  clearCacheAgeTimer();
   rebuildCoalesceScheduled = false;
   beforeQuitRegistered = false;
   if (themeListener) {

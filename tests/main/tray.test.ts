@@ -1,9 +1,14 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  defaultCalendarUiState,
+  type CalendarUiState,
+} from "../../src/domain/entities/calendar-ui-state.js";
 import type { MeetingEvent } from "../../src/domain/entities/meeting-event.js";
 import { DEFAULT_SETTINGS } from "../../src/domain/entities/settings.js";
 import type { AppGraphOverrides } from "../../src/main/composition/app-graph.js";
 import { createMockEvent as createSharedMockEvent, asTestIsoUtc } from "../helpers/test-utils.js";
 import { testAppGraph } from "../helpers/app-graph.js";
+import { captureLog } from "../helpers/main-log.js";
 
 type MockTrayInstance = {
   setToolTip: ReturnType<typeof vi.fn>;
@@ -171,11 +176,21 @@ async function flushTrayRebuild(): Promise<void> {
   await Promise.resolve();
 }
 
+/** Labels of the menu that was built last. */
+function menuLabels(Menu: typeof import("electron").Menu): string[] {
+  const template = vi.mocked(Menu.buildFromTemplate).mock.calls.at(-1)?.[0] ?? [];
+  return template.map((item) => String(item.label));
+}
+
 // Tray module exports
 describe("tray module exports", () => {
   beforeEach(() => {
     vi.resetModules();
     platformState.darwin = true;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("exports setupTray and updateTrayTitle functions", async () => {
@@ -278,7 +293,7 @@ describe("tray module exports", () => {
     const trayInstance = getLatestTrayInstance(Tray);
     expect(Menu.buildFromTemplate).toHaveBeenCalledWith(
       expect.arrayContaining([
-        expect.objectContaining({ label: "No upcoming meetings", enabled: false }),
+        expect.objectContaining({ label: "Checking your calendar…", enabled: false }),
         expect.objectContaining({ label: "Refresh" }),
       ]),
     );
@@ -303,6 +318,111 @@ describe("tray module exports", () => {
 
     // Then: the already-installed native menu is rebuilt for the next click.
     expect(trayInstance.setContextMenu).toHaveBeenCalledWith({});
+  });
+
+  it("keeps the installed menu through the last fifteen minutes and replaces it at the start", async () => {
+    vi.useFakeTimers({ now: new Date(2026, 6, 30, 9, 44, 30) });
+    const { requestTrayRebuild, setupTray, destroyTray } = await import("../../src/main/tray.js");
+    const { mainBus } = await import("../../src/main/events.js");
+    const { onDisplayHorizonTick, setDisplayHorizonEvents, _resetDisplayHorizonForTest } =
+      await import("../../src/main/system/display-horizon.js");
+    const { BrowserWindow, Menu, Tray } = await import("electron");
+    const mockWindow = new BrowserWindow();
+    const event = createMockEvent({
+      startDate: asTestIsoUtc(new Date(2026, 6, 30, 9, 59, 30).toISOString()),
+      endDate: asTestIsoUtc(new Date(2026, 6, 30, 10, 30).toISOString()),
+    });
+    setupTray(mockWindow, createTrayGraph());
+    mainBus.emit("meeting-list-updated", [event]);
+    await flushTrayRebuild();
+    const trayInstance = getLatestTrayInstance(Tray);
+    trayInstance.setContextMenu.mockClear();
+    let ticks = 0;
+    onDisplayHorizonTick(() => {
+      ticks += 1;
+      requestTrayRebuild(mockWindow);
+    });
+    setDisplayHorizonEvents([event]);
+
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+    expect(ticks).toBe(15);
+    expect(trayInstance.setContextMenu).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(trayInstance.setContextMenu).toHaveBeenCalledOnce();
+    expect(menuLabels(Menu).join()).toContain("In progress");
+    _resetDisplayHorizonForTest();
+    destroyTray();
+  });
+
+  it("records a rebuild that changed nothing as an empty trace row", async () => {
+    vi.stubEnv("GOGMEET_PERF_TRACE", "1");
+    const { requestTrayRebuild, setupTray, destroyTray } = await import("../../src/main/tray.js");
+    const { mainBus } = await import("../../src/main/events.js");
+    const { getPerfTraceRecords } = await import("../../src/main/utils/performance-trace.js");
+    const { BrowserWindow } = await import("electron");
+    const mockWindow = new BrowserWindow();
+    setupTray(mockWindow, createTrayGraph());
+    mainBus.emit("meeting-list-updated", [createMockEvent({ title: "Salary talk" })]);
+    await flushTrayRebuild();
+    const before = getPerfTraceRecords().length;
+
+    requestTrayRebuild(mockWindow);
+    await flushTrayRebuild();
+
+    const rows = getPerfTraceRecords().slice(before);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        operation: "tray-rebuild",
+        outcome: "ok",
+        durationMs: 0,
+        count: 0,
+      }),
+    ]);
+    expect(JSON.stringify(getPerfTraceRecords())).not.toContain("Salary");
+    vi.unstubAllEnvs();
+    destroyTray();
+  });
+
+  it("keeps the last-synced text current between polls, and touches the menu only for it", async () => {
+    vi.useFakeTimers({ now: new Date(2026, 6, 30, 9, 0) });
+    const { setupTray, destroyTray } = await import("../../src/main/tray.js");
+    const { mainBus } = await import("../../src/main/events.js");
+    const { BrowserWindow, Menu, Tray } = await import("electron");
+    const offline = (cacheAgeMs: number | null): CalendarUiState => ({
+      ...defaultCalendarUiState(),
+      permission: "granted",
+      phase: "offline-cached",
+      events: [],
+      offline: cacheAgeMs !== null,
+      cacheAgeMs,
+    });
+    setupTray(new BrowserWindow(), createTrayGraph());
+    const trayInstance = getLatestTrayInstance(Tray);
+
+    mainBus.emit("calendar-status-updated", offline(58 * 60_000 + 30_000));
+    await flushTrayRebuild();
+    expect(menuLabels(Menu)).toContain("Offline — last synced 58 min ago");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(menuLabels(Menu)).toContain("Offline — last synced 59 min ago");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(menuLabels(Menu)).toContain("Offline — last synced 1 hr ago");
+
+    trayInstance.setContextMenu.mockClear();
+    await vi.advanceTimersByTimeAsync(59 * 60_000);
+    expect(trayInstance.setContextMenu).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(trayInstance.setContextMenu).toHaveBeenCalledOnce();
+    expect(menuLabels(Menu)).toContain("Offline — last synced 2 hr ago");
+
+    mainBus.emit("calendar-status-updated", offline(null));
+    await flushTrayRebuild();
+    expect(vi.getTimerCount()).toBe(0);
+
+    mainBus.emit("calendar-status-updated", offline(0));
+    await flushTrayRebuild();
+    destroyTray();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("on Windows left-click forcePolls and popUpContextMenu", async () => {
@@ -518,6 +638,47 @@ describe("tray module exports", () => {
     expect(trayInstance.setImage).toHaveBeenCalled();
   });
 
+  it("shows a disconnect that left something behind instead of the old account", async () => {
+    const old = createMockEvent({ title: "Old meeting" });
+    let state: CalendarUiState = {
+      ...defaultCalendarUiState(),
+      permission: "granted",
+      phase: "ready",
+      accountEmail: "u@example.com",
+      events: [old],
+      oauthConfigured: true,
+    };
+    const text = "Disconnected, but some saved calendar data could not be deleted.";
+    const disconnect = vi.fn(async () => {
+      state = { ...defaultCalendarUiState(), oauthConfigured: true, lastError: text };
+      throw new Error(text);
+    });
+    platformState.darwin = false;
+    const lines = captureLog();
+    const { setupTray } = await import("../../src/main/tray.js");
+    const { mainBus } = await import("../../src/main/events.js");
+    const { Menu } = await import("electron");
+    setupTray({} as never, createTrayGraph({ calendar: { disconnect, getUiState: () => state } }));
+    mainBus.emit("meeting-list-updated", [old]);
+    await flushTrayRebuild();
+    const labels = () => {
+      const template = vi.mocked(Menu.buildFromTemplate).mock.calls.at(-1)?.[0] ?? [];
+      return template.map((item) => String(item.label));
+    };
+    const shown = vi.mocked(Menu.buildFromTemplate).mock.calls.at(-1)?.[0] ?? [];
+    expect(labels().join()).toContain("Old meeting");
+
+    const click = shown.find((item) => item.label === "Disconnect Google Calendar")?.click;
+    (click as (() => void) | undefined)?.();
+    await vi.waitFor(() => expect(lines).not.toEqual([]));
+    await flushTrayRebuild();
+
+    expect(lines).toEqual(["[error] (calendar) disconnect-failed error=Error message=[redacted]"]);
+    expect(labels()).toContain(text);
+    expect(labels()).toContain("Connect Google Calendar…");
+    expect(labels().join()).not.toContain("Old meeting");
+  });
+
   it("menu callbacks invoke graph surfaces", async () => {
     const join = vi.fn().mockResolvedValue({ ok: true, value: undefined });
     const forcePoll = vi.fn().mockResolvedValue(undefined);
@@ -646,6 +807,8 @@ describe("tray module exports", () => {
       },
     });
     trayMod.setupTray({} as never, graph2);
+    const events2 = await import("../../src/main/events.js");
+    events2.mainBus.emit("calendar-status-updated", graph2.calendar.getUiState());
     await flushTrayRebuild();
     const template2 = vi.mocked(electron2.Menu.buildFromTemplate).mock.calls.at(-1)?.[0] as Array<{
       label?: string;
@@ -782,5 +945,76 @@ describe("tray module exports", () => {
     await flushTrayRebuild();
     expect(Menu.buildFromTemplate).toHaveBeenCalled();
     destroyTray();
+  });
+
+  describe("before the calendar has answered", () => {
+    const CHECKING = "Checking your calendar…";
+    const answered = (state: Partial<CalendarUiState>): CalendarUiState => ({
+      ...defaultCalendarUiState(),
+      ...state,
+    });
+
+    async function trayWith(first: CalendarUiState): Promise<{
+      labels: () => string[];
+      publish: (state: CalendarUiState) => Promise<void>;
+    }> {
+      const { setupTray } = await import("../../src/main/tray.js");
+      const { mainBus } = await import("../../src/main/events.js");
+      const { BrowserWindow, Menu } = await import("electron");
+      setupTray(new BrowserWindow(), createTrayGraph({ calendar: { getUiState: () => first } }));
+      await flushTrayRebuild();
+      return {
+        labels: () => menuLabels(Menu),
+        publish: async (state) => {
+          mainBus.emit("calendar-status-updated", state);
+          await flushTrayRebuild();
+        },
+      };
+    }
+
+    it.each<[string, boolean, Partial<CalendarUiState>, string]>([
+      [
+        "ready",
+        true,
+        { permission: "granted", phase: "ready", events: [] },
+        "No upcoming meetings",
+      ],
+      ["denied", true, { permission: "denied", phase: "disconnected" }, "Calendar access denied"],
+      [
+        "ready",
+        false,
+        { permission: "granted", phase: "ready", events: [] },
+        "No upcoming meetings",
+      ],
+      ["denied", false, { permission: "denied", phase: "error" }, "Reconnect Google Calendar…"],
+      // Exactly the state that the tray started with, but this time it is an answer.
+      ["disconnected", false, {}, "Connect Google Calendar…"],
+    ])("says so and then shows %s (macOS: %s) without a click", async (_, darwin, state, label) => {
+      platformState.darwin = darwin;
+      const tray = await trayWith(defaultCalendarUiState());
+      expect(tray.labels()[0]).toBe(CHECKING);
+      expect(tray.labels()).toEqual(expect.arrayContaining(["Refresh", "Settings...", "Quit"]));
+
+      await tray.publish(answered(state));
+
+      expect(tray.labels()).toContain(label);
+      expect(tray.labels()).not.toContain(CHECKING);
+    });
+
+    it("keeps saying so while macOS waits for the user, and stops when that fails", async () => {
+      const tray = await trayWith(defaultCalendarUiState());
+      await tray.publish(answered({ phase: "disconnected" }));
+      expect(tray.labels()[0]).toBe(CHECKING);
+      await tray.publish(answered({ phase: "connecting" }));
+      expect(tray.labels()[0]).toBe(CHECKING);
+      await tray.publish(answered({ phase: "error", lastError: "The helper is gone" }));
+      expect(tray.labels()[0]).toBe("The helper is gone");
+    });
+
+    it("shows an answer that came before the tray", async () => {
+      platformState.darwin = false;
+      const tray = await trayWith(answered({ permission: "denied", phase: "error" }));
+      expect(tray.labels()).toContain("Reconnect Google Calendar…");
+    });
   });
 });

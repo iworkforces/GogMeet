@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { createMockEvent } from "../helpers/test-utils.js";
+import { asTestEventId, asTestIsoUtc, createMockEvent } from "../helpers/test-utils.js";
 import type { CalendarUiState } from "../../src/domain/entities/calendar-ui-state.js";
 
 // tray.ts imports about-window (reads SVG at module load) — mock before import.
@@ -90,6 +90,38 @@ describe("trayMenuSignature", () => {
     expect(after).not.toBe(during);
   });
 
+  it("changes at the start, the end and local midnight, and nowhere between them", () => {
+    const meeting = createMockEvent({
+      id: asTestEventId("today"),
+      startDate: asTestIsoUtc(new Date(2026, 6, 30, 22, 0).toISOString()),
+      endDate: asTestIsoUtc(new Date(2026, 6, 30, 23, 0).toISOString()),
+    });
+    const tomorrow = createMockEvent({
+      id: asTestEventId("tomorrow"),
+      startDate: asTestIsoUtc(new Date(2026, 6, 31, 9, 0).toISOString()),
+      endDate: asTestIsoUtc(new Date(2026, 6, 31, 10, 0).toISOString()),
+    });
+    const changes: string[] = [];
+    let previous: string | null = null;
+    const from = new Date(2026, 6, 30, 21, 30).getTime();
+    for (let minute = 0; minute <= 180; minute += 1) {
+      const now = from + minute * 60_000;
+      const signature = trayMenuSignature(baseUi, [meeting, tomorrow], true, "ok", null, now);
+      if (previous !== null && signature !== previous) {
+        changes.push(new Date(now).toTimeString().slice(0, 5));
+      }
+      previous = signature;
+    }
+    expect(changes).toEqual(["22:00", "23:00", "00:00"]);
+  });
+
+  it("changes with the last-synced text and not with the age behind it", () => {
+    const at = (cacheAgeMs: number | null) =>
+      trayMenuSignature({ ...baseUi, offline: true, cacheAgeMs }, [], true, "ok", null);
+    expect(at(119_000)).toBe(at(61_000));
+    expect(at(120_000)).not.toBe(at(119_000));
+    expect(at(null)).not.toBe(at(0));
+  });
   it("changes when the same event id is rescheduled (start/end)", () => {
     const id = createMockEvent().id;
     const morning = createMockEvent({
