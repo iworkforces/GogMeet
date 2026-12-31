@@ -5,34 +5,37 @@
 
 import { app } from "electron";
 
-import { type PerfProbeMode, preflightPerformanceProbe } from "./performance-probe-contract.js";
+import {
+  type PerfProbeMode,
+  type ProbePreflightFailure,
+  preflightPerformanceProbe,
+} from "./performance-probe-contract.js";
+import type { AppGraphScheduler } from "../composition/app-graph.js";
 import { isPerfTraceEnabled, perfTrace } from "../utils/performance-trace.js";
+import type { PerfTraceStartupPhase } from "../utils/performance-trace.js";
 import {
   flushPerfTraceToUserData,
   registerPerfTraceBeforeQuitFlush,
 } from "../utils/performance-trace-file.js";
 
-export type ProbeRunResult =
-  | { status: "ok"; mode: PerfProbeMode }
-  | { status: "blocked"; reason: string }
-  | { status: "fatal"; reason: string };
+export type ProbeRunResult<Reason extends string = string> =
+  { status: "ok"; mode: PerfProbeMode } | { status: "fatal"; reason: Reason };
+
+/** Why a startup measurement has nothing to report. Spelled out, because the log has it. */
+export type StartupProbeFailure =
+  "first-poll-timeout" | "startup-failed" | "first-poll-failed" | "trace-not-written";
 
 /**
  * Validate env + packaged + userData before any probe surface runs.
  */
 export function preflightOrBlock():
-  { ok: true; mode: PerfProbeMode; userDataPath: string } | { ok: false; result: ProbeRunResult } {
+  | { ok: true; mode: PerfProbeMode; userDataPath: string }
+  | { ok: false; reason: ProbePreflightFailure } {
   let userData: string;
   try {
     userData = app.getPath("userData");
-  } catch (err) {
-    return {
-      ok: false,
-      result: {
-        status: "blocked",
-        reason: err instanceof Error ? err.message : "userData unavailable",
-      },
-    };
+  } catch {
+    return { ok: false, reason: "user-data-missing" };
   }
   const preflight = preflightPerformanceProbe({
     envMode: process.env["GOGMEET_PERF_PROBE"],
@@ -40,71 +43,68 @@ export function preflightOrBlock():
     perfTraceEnabled: isPerfTraceEnabled(),
     userDataPath: userData,
   });
-  if (!preflight.ok) {
-    return {
-      ok: false,
-      result: { status: "blocked", reason: preflight.reason },
-    };
-  }
+  if (!preflight.ok) return { ok: false, reason: preflight.reason };
   return { ok: true, mode: preflight.mode, userDataPath: preflight.userDataPath };
 }
 
-function recordNotExercised(phase: string): void {
-  // Finite startup-phase not-exercised rows for safe-profile receipts.
-  const allowed = new Set([
-    "updater",
-    "helper-spawn",
-    "helper-query",
-    "helper-parse",
-    "power-events",
-    "global-shortcuts",
-    "notification-permission",
-    "auto-launch",
-    "oauth",
-    "shell-egress",
-  ]);
-  if (!allowed.has(phase)) return;
-  perfTrace({
-    operation: "startup-phase",
-    phase: phase as
-      | "updater"
-      | "helper-spawn"
-      | "helper-query"
-      | "helper-parse"
-      | "power-events"
-      | "global-shortcuts"
-      | "notification-permission"
-      | "auto-launch"
-      | "oauth"
-      | "shell-egress",
-    outcome: "not-exercised",
-    startMs: 0,
-    durationMs: 0,
-  });
+/** External work that the safe startup profile leaves out. */
+const NOT_EXERCISED_PHASES = [
+  "updater",
+  "helper-spawn",
+  "helper-query",
+  "helper-parse",
+  "power-events",
+  "global-shortcuts",
+  "notification-permission",
+  "auto-launch",
+  "oauth",
+  "shell-egress",
+] as const satisfies readonly PerfTraceStartupPhase[];
+
+/**
+ * Time the first poll may take after startup. The harness ends the whole app after 90 seconds,
+ * so this has to come first for the app to exit with its own error.
+ */
+export const FIRST_POLL_LIMIT_MS: number = 60_000;
+
+async function withinLimit<T>(work: Promise<T>, limitMs: number): Promise<T | "timeout"> {
+  const limit = Promise.withResolvers<"timeout">();
+  const timer = setTimeout(() => limit.resolve("timeout"), limitMs);
+  try {
+    return await Promise.race([work, limit.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
- * After probe-safe initializeApp completes, record suppressed external phases
- * and flush the fixed trace file, then exit.
+ * Wait until startup is over and the first poll has left its row, then write the trace once.
+ * `starting` is the probe-safe launch: its graph, or null when it failed. A failed start or poll
+ * is written too, because its row says what failed. A poll that never ends leaves no file.
  */
-export function finalizeStartupProbe(userDataPath: string): void {
-  for (const phase of [
-    "updater",
-    "helper-spawn",
-    "helper-query",
-    "helper-parse",
-    "power-events",
-    "global-shortcuts",
-    "notification-permission",
-    "auto-launch",
-    "oauth",
-    "shell-egress",
-  ] as const) {
-    recordNotExercised(phase);
+export async function runStartupProbe(
+  userDataPath: string,
+  starting: Promise<{ readonly scheduler: Pick<AppGraphScheduler, "whenFirstPollSettled"> } | null>,
+): Promise<ProbeRunResult<StartupProbeFailure>> {
+  const graph = await starting;
+  const firstPoll =
+    graph && (await withinLimit(graph.scheduler.whenFirstPollSettled(), FIRST_POLL_LIMIT_MS));
+  if (firstPoll === "timeout") return { status: "fatal", reason: "first-poll-timeout" };
+
+  for (const phase of NOT_EXERCISED_PHASES) {
+    perfTrace({
+      operation: "startup-phase",
+      phase,
+      outcome: "not-exercised",
+      startMs: 0,
+      durationMs: 0,
+    });
   }
-  registerPerfTraceBeforeQuitFlush(app);
-  // Single flush after all rows (flush is idempotent; do not write then append).
-  flushPerfTraceToUserData(userDataPath);
+  const written = flushPerfTraceToUserData(userDataPath);
+  if (firstPoll === null) return { status: "fatal", reason: "startup-failed" };
+  if (firstPoll === "error") return { status: "fatal", reason: "first-poll-failed" };
+  if (!written.ok) return { status: "fatal", reason: "trace-not-written" };
+  return { status: "ok", mode: "startup" };
 }
 
 /**
@@ -130,16 +130,9 @@ export async function runNamedProbeSurface(
         await runSafeStorageProbe(userDataPath);
       }
     };
-    await Promise.race([
-      run(),
-      new Promise<never>((_resolve, reject) => {
-        const t = setTimeout(
-          () => reject(new Error(`probe-surface-timeout:${mode}`)),
-          SURFACE_BUDGET_MS,
-        );
-        t.unref?.();
-      }),
-    ]);
+    if ((await withinLimit(run(), SURFACE_BUDGET_MS)) === "timeout") {
+      throw new Error(`probe-surface-timeout:${mode}`);
+    }
     // Ensure terminal is published even if driver already flushed.
     flushPerfTraceToUserData(userDataPath);
     return { status: "ok", mode };
