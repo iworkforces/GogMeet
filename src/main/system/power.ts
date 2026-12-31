@@ -1,8 +1,11 @@
 import { powerMonitor, powerSaveBlocker } from "electron";
 
 import { mainBus } from "../events.js";
+import { systemLog } from "../utils/log.js";
 
 const BASE_POLL_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes
+/** Opening the laptop sends `resume` and `unlock-screen`. Leaves time to type the password. */
+const WAKE_EVENTS_WINDOW_MS = 30_000;
 
 /** Cached battery state — updated on powerMonitor events, avoids sync IOKit query on every poll */
 let cachedOnBattery = powerMonitor.onBatteryPower;
@@ -16,7 +19,7 @@ export function getPollInterval(): number {
 }
 
 /** Why power management invoked the lifecycle callback. */
-export type PowerChangeReason = "battery" | "ac" | "resume" | "unlock";
+export type PowerChangeReason = "battery" | "ac" | "suspend" | "resume" | "unlock";
 
 export function initPowerManagement(onChange: (reason: PowerChangeReason) => void): void {
   cachedOnBattery = powerMonitor.onBatteryPower;
@@ -30,12 +33,20 @@ export function initPowerManagement(onChange: (reason: PowerChangeReason) => voi
     onChange("ac");
   });
   // Sleep/wake and unlock: timers may be stale; re-fetch without tearing down fired state.
-  powerMonitor.on("resume", () => {
-    onChange("resume");
+  let lastWakeAtMs: number | null = null;
+  const reportWake = (reason: "resume" | "unlock"): void => {
+    // Monotonic: the wall clock is often corrected right after a wake.
+    const now = performance.now();
+    if (lastWakeAtMs !== null && now - lastWakeAtMs < WAKE_EVENTS_WINDOW_MS) return;
+    lastWakeAtMs = now;
+    onChange(reason);
+  };
+  powerMonitor.on("suspend", () => {
+    lastWakeAtMs = null;
+    onChange("suspend");
   });
-  powerMonitor.on("unlock-screen", () => {
-    onChange("unlock");
-  });
+  powerMonitor.on("resume", () => reportWake("resume"));
+  powerMonitor.on("unlock-screen", () => reportWake("unlock"));
 }
 
 /**
@@ -57,6 +68,7 @@ export function initPowerEvents(): void {
 export function cleanupPowerManagement(): void {
   powerMonitor.removeAllListeners("on-battery");
   powerMonitor.removeAllListeners("on-ac");
+  powerMonitor.removeAllListeners("suspend");
   powerMonitor.removeAllListeners("resume");
   powerMonitor.removeAllListeners("unlock-screen");
 }
@@ -70,7 +82,7 @@ export function preventSleep(): void {
     try {
       blockerId = powerSaveBlocker.start("prevent-display-sleep");
     } catch (err) {
-      console.error("[power] preventSleep error:", err);
+      systemLog.error("sleep-blocker-failed", { part: "start", error: err });
       refCount--;
       blockerId = null;
     }
@@ -84,7 +96,7 @@ export function allowSleep(): void {
     try {
       powerSaveBlocker.stop(blockerId);
     } catch (err) {
-      console.error("[power] allowSleep error:", err);
+      systemLog.error("sleep-blocker-failed", { part: "stop", error: err });
     }
     blockerId = null;
   }
@@ -100,7 +112,7 @@ export function _resetSleepBlocker(): void {
     try {
       powerSaveBlocker.stop(blockerId);
     } catch (err) {
-      console.error("[power] _resetSleepBlocker error:", err);
+      systemLog.error("sleep-blocker-failed", { part: "stop", error: err });
     }
   }
   blockerId = null;

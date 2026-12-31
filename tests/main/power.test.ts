@@ -11,6 +11,7 @@ import {
   isSleepPrevented,
   _resetSleepBlocker,
 } from "../../src/main/system/power.js";
+import { captureLog } from "../helpers/main-log.js";
 
 describe("power", () => {
   beforeEach(() => {
@@ -72,11 +73,12 @@ describe("power", () => {
       expect(isOnBattery()).toBe(true);
       expect(getPollInterval()).toBe(240_000);
       // Verify listeners were registered (F4: resume + unlock-screen added)
+      expect(powerMonitor.on).toHaveBeenCalledWith("suspend", expect.any(Function));
       expect(powerMonitor.on).toHaveBeenCalledWith("on-battery", expect.any(Function));
       expect(powerMonitor.on).toHaveBeenCalledWith("on-ac", expect.any(Function));
       expect(powerMonitor.on).toHaveBeenCalledWith("resume", expect.any(Function));
       expect(powerMonitor.on).toHaveBeenCalledWith("unlock-screen", expect.any(Function));
-      expect(powerMonitor.on).toHaveBeenCalledTimes(4);
+      expect(powerMonitor.on).toHaveBeenCalledTimes(5);
     });
 
     it("invokes onChange when resume event fires (F4: post-sleep poll)", () => {
@@ -103,6 +105,37 @@ describe("power", () => {
       expect(onChange).toHaveBeenCalledWith("unlock");
     });
 
+    it.each([
+      ["resume", "unlock-screen"],
+      ["unlock-screen", "resume"],
+    ])("reports %s and %s close together as one wake", (first, second) => {
+      vi.useFakeTimers();
+      const onChange = vi.fn();
+      initPowerManagement(onChange);
+      const fire = (event: string): void => {
+        const calls = vi.mocked(powerMonitor.on).mock.calls as unknown as [string, () => void][];
+        for (const [name, handler] of calls) if (name === event) handler();
+      };
+
+      fire(first);
+      vi.advanceTimersByTime(20_000);
+      fire(second);
+      expect(onChange).toHaveBeenCalledOnce();
+
+      // Later the screen was locked and unlocked without any sleep.
+      vi.advanceTimersByTime(60_000);
+      fire("unlock-screen");
+      expect(onChange).toHaveBeenCalledTimes(2);
+      expect(onChange).toHaveBeenLastCalledWith("unlock");
+
+      // A new sleep starts a new wake, however short it was.
+      fire("suspend");
+      expect(onChange).toHaveBeenLastCalledWith("suspend");
+      fire("resume");
+      expect(onChange).toHaveBeenLastCalledWith("resume");
+      expect(onChange).toHaveBeenCalledTimes(4);
+      vi.useRealTimers();
+    });
     it("on-battery and on-ac handlers flip cached state and call onChange", () => {
       const onChange = vi.fn();
       initPowerManagement(onChange);
@@ -144,14 +177,15 @@ describe("power", () => {
   });
 
   describe("cleanupPowerManagement", () => {
-    it("removes all power listeners (F4: includes resume + unlock-screen)", () => {
+    it("removes all power listeners (F4: includes suspend + resume + unlock-screen)", () => {
       cleanupPowerManagement();
 
       expect(powerMonitor.removeAllListeners).toHaveBeenCalledWith("on-battery");
       expect(powerMonitor.removeAllListeners).toHaveBeenCalledWith("on-ac");
+      expect(powerMonitor.removeAllListeners).toHaveBeenCalledWith("suspend");
       expect(powerMonitor.removeAllListeners).toHaveBeenCalledWith("resume");
       expect(powerMonitor.removeAllListeners).toHaveBeenCalledWith("unlock-screen");
-      expect(powerMonitor.removeAllListeners).toHaveBeenCalledTimes(4);
+      expect(powerMonitor.removeAllListeners).toHaveBeenCalledTimes(5);
     });
   });
 
@@ -292,28 +326,30 @@ describe("power — extended powerSaveBlocker lifecycle", () => {
     vi.mocked(powerSaveBlocker.start).mockImplementationOnce(() => {
       throw new Error("blocker init failed");
     });
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
 
     expect(() => preventSleep()).not.toThrow();
     expect(isSleepPrevented()).toBe(false);
     // Subsequent preventSleep can still establish a blocker (refCount rolled back)
     preventSleep();
     expect(isSleepPrevented()).toBe(true);
-
-    errSpy.mockRestore();
+    expect(lines).toEqual([
+      "[error] (system) sleep-blocker-failed part=start error=Error message=[redacted]",
+    ]);
   });
 
   it("allowSleep recovers gracefully when powerSaveBlocker.stop throws", () => {
     vi.mocked(powerSaveBlocker.stop).mockImplementationOnce(() => {
       throw new Error("blocker stop failed");
     });
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
 
     preventSleep();
     expect(() => allowSleep()).not.toThrow();
     // After failed stop, blockerId is cleared so isSleepPrevented reports false
     expect(isSleepPrevented()).toBe(false);
-
-    errSpy.mockRestore();
+    expect(lines).toEqual([
+      "[error] (system) sleep-blocker-failed part=stop error=Error message=[redacted]",
+    ]);
   });
 });
