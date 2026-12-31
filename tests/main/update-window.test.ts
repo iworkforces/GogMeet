@@ -61,12 +61,14 @@ vi.mock("node:fs", () => ({
   readFileSync: vi.fn().mockReturnValue("<svg></svg>"),
 }));
 
+const removeDefaultMenu = vi.hoisted(() => vi.fn());
 vi.mock("../../src/main/utils/window-chrome.js", () => ({
   platformWindowChrome: vi.fn().mockReturnValue({
     titleBarStyle: "hiddenInset",
     backgroundColor: "#0d1117",
   }),
   bindWindowsThemeBackground: vi.fn().mockReturnValue(() => undefined),
+  removeDefaultMenu,
 }));
 
 vi.mock("../../src/main/windows/dock-visibility.js", () => ({
@@ -123,6 +125,7 @@ describe("update-window", () => {
     });
 
     expect(BrowserWindow).toHaveBeenCalledTimes(1);
+    expect(removeDefaultMenu).toHaveBeenCalledExactlyOnceWith(windowInstances[0]);
     expect(BrowserWindow).toHaveBeenCalledWith(
       expect.objectContaining({
         width: 340,
@@ -248,6 +251,28 @@ describe("update-window", () => {
     close!(event);
     expect(event.preventDefault).toHaveBeenCalled();
     await expect(pending).resolves.toEqual({ response: 0 });
+  });
+
+  it("closes for real only while an update is being installed", async () => {
+    const { presentUpdateDialog } = await getModule();
+    const { setUpdateInstalling } = await import("../../src/main/windows/update-install.js");
+    const pending = presentUpdateDialog({ message: "Ready", buttons: ["Restart Now", "Later"] });
+    await vi.waitFor(() => {
+      expect(windowInstances[0]?.loadURL).toHaveBeenCalled();
+    });
+    const win = windowInstances[0]!;
+    const close = getWindowHandlers(win).get("close")!;
+
+    setUpdateInstalling(true);
+    const event = { preventDefault: vi.fn() };
+    close(event);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(win.hide).not.toHaveBeenCalled();
+
+    setUpdateInstalling(false);
+    close(event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    await expect(pending).resolves.toEqual({ response: 1 });
   });
 
   it("Open Releases-only Escape returns cancelId beyond last button", async () => {

@@ -12,10 +12,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync } from "node:fs";
 import { SECURE_WEB_PREFERENCES } from "../utils/browser-window.js";
-import { bindWindowsThemeBackground, platformWindowChrome } from "../utils/window-chrome.js";
+import {
+  bindWindowsThemeBackground,
+  platformWindowChrome,
+  removeDefaultMenu,
+} from "../utils/window-chrome.js";
 import { escapeHtml } from "../../shared/utils/escape-html.js";
 import { APP_ICON_AURORA_CSS, appIconWithAuroraHtml } from "../../shared/utils/app-icon-aurora.js";
 import { acquireDockVisibility, releaseDockVisibility } from "./dock-visibility.js";
+import { isUpdateInstalling } from "./update-install.js";
+import { windowLog } from "../utils/log.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -353,6 +359,8 @@ function buildHtml(options: UpdateDialogOptions): string {
     letter-spacing: 0.01em;
     max-width: 280px;
     margin-bottom: 0;
+    /* A file path has no spaces to break at. */
+    overflow-wrap: anywhere;
   }
   .detail--empty { display: none; }
   .checking-hint {
@@ -496,6 +504,7 @@ function ensureWindow(): BrowserWindow {
     webPreferences: { ...SECURE_WEB_PREFERENCES },
   });
 
+  removeDefaultMenu(win);
   unbindTheme?.();
   unbindTheme = bindWindowsThemeBackground(win, "update");
 
@@ -524,7 +533,7 @@ function ensureWindow(): BrowserWindow {
   });
 
   win.on("close", (event) => {
-    if (win.__forceDestroy) return;
+    if (win.__forceDestroy || isUpdateInstalling()) return;
     event.preventDefault();
     settleAndHide(activeCancelId);
   });
@@ -591,7 +600,7 @@ export async function presentUpdateDialog(
   // window stays open until a result presentation or user dismiss.
   if (phase === "checking") {
     await win.loadURL(url).catch((err: unknown) => {
-      console.error("[Update] Failed to load update dialog:", err);
+      windowLog.error("page-load-failed", { part: "update", error: err });
     });
     // Only show if this presentation was not settled (Escape/close) mid-load.
     if (!win.isDestroyed() && gen === dialogGeneration) {
@@ -608,7 +617,7 @@ export async function presentUpdateDialog(
     void win
       .loadURL(url)
       .catch((err: unknown) => {
-        console.error("[Update] Failed to load update dialog:", err);
+        windowLog.error("page-load-failed", { part: "update", error: err });
       })
       .then(() => {
         // Stale load: never cancel a newer waiter and never re-show.
