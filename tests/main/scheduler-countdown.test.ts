@@ -1,6 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { ScheduledEventSnapshot } from "../../src/main/scheduler/state/index.js";
-import { asTestEventId, asTestMeetUrl } from "../helpers/test-utils.js";
+import {
+  asTestEventId,
+  asTestIsoUtc,
+  asTestMeetUrl,
+  createMockEvent,
+} from "../helpers/test-utils.js";
 import type { SchedulerRuntime } from "../../src/main/scheduler/runtime.js";
 import type { SchedulerState } from "../../src/main/scheduler/state/index.js";
 import { schedulerTestContext } from "../helpers/scheduler-runtime.js";
@@ -23,6 +28,9 @@ const {
   startInMeetingCountdown: startInMeetingCountdownImpl,
   clearAllDisplayTimers: clearAllDisplayTimersImpl,
 } = await import("../../src/main/scheduler/countdown.js");
+const { scheduleEvents } = await import("../../src/main/scheduler/index.js");
+const { clearInMeetingState } = await import("../../src/main/scheduler/state/index.js");
+const { suspendAutomation } = await import("../../src/main/scheduler/suspend-automation.js");
 
 let runtime: SchedulerRuntime;
 type TestSchedulerState = Omit<
@@ -468,6 +476,25 @@ describe("startInMeetingCountdown", () => {
     expect(state.scheduledEventData.has("evt-1")).toBe(false);
     expect(state.activeInMeetingEventId).toBeNull();
   });
+
+  it("brings the upcoming title back at once even if nothing else marked it dirty", () => {
+    const now = Date.now();
+    state.countdownIntervals.set(
+      "next",
+      setInterval(() => {}, 60_000),
+    );
+    state.scheduledEventData.set("next", makeSnapshot({ title: "Next", startMs: now + 600_000 }));
+    state.activeTitleEventId = "next";
+    state.titleDirty = false;
+    state.scheduledEventData.set("evt-1", makeSnapshot({ title: "Now", endMs: now + 90_000 }));
+    startInMeetingCountdown("evt-1", { title: "Now", endMs: now + 90_000 });
+    vi.mocked(state.onTrayTitleUpdate!).mockClear();
+
+    vi.advanceTimersByTime(90_000);
+
+    expect(state.onTrayTitleUpdate).toHaveBeenLastCalledWith("Next", 9);
+    clearInterval(state.countdownIntervals.get("next"));
+  });
 });
 
 describe("clearAllDisplayTimers", () => {
@@ -586,5 +613,111 @@ describe("clearAllDisplayTimers", () => {
   it("is safe to call when maps are already empty", () => {
     expect(() => clearAllDisplayTimers()).not.toThrow();
     expect(state.countdownIntervals.size).toBe(0);
+  });
+});
+
+describe("in-meeting countdown for a distant end", () => {
+  const DAY = 24 * 60 * 60_000;
+  const LONGEST_TIMEOUT_MS = 2_147_483_647;
+  const id = asTestEventId("on-call");
+  let title: ReturnType<typeof vi.fn>;
+  let endMs: number;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T09:00:00.000Z"));
+    title = vi.fn();
+    state.onTrayTitleUpdate = title;
+    endMs = Date.now() + 30 * DAY;
+    state.scheduledEventData.set(id, makeSnapshot({ title: "On call", endMs }));
+  });
+
+  afterEach(() => {
+    suspendAutomation(runtime);
+    vi.useRealTimers();
+  });
+
+  it("is still running a minute later and never asks for a longer timeout than Node allows", () => {
+    const timeouts = vi.spyOn(globalThis, "setTimeout");
+    startInMeetingCountdown(id, { title: "On call", endMs });
+
+    vi.advanceTimersByTime(60_000);
+
+    expect(state.inMeetingIntervals.has(id)).toBe(true);
+    expect(state.inMeetingEndTimers.has(id)).toBe(true);
+    expect(state.scheduledEventData.has(id)).toBe(true);
+    expect(title).toHaveBeenLastCalledWith("On call", 30 * 24 * 60 - 1, true);
+    vi.advanceTimersByTime(25 * DAY);
+    expect(timeouts.mock.calls.map(([, delay]) => delay)).toEqual([
+      LONGEST_TIMEOUT_MS,
+      30 * DAY - LONGEST_TIMEOUT_MS,
+    ]);
+    expect(state.inMeetingEndTimers.size).toBe(1);
+    timeouts.mockRestore();
+  });
+
+  it("finishes once, at the captured end", () => {
+    startInMeetingCountdown(id, { title: "On call", endMs });
+
+    vi.advanceTimersByTime(30 * DAY - 1);
+    expect(state.inMeetingIntervals.has(id)).toBe(true);
+    title.mockClear();
+
+    vi.advanceTimersByTime(1);
+    expect(state.inMeetingIntervals.has(id)).toBe(false);
+    expect(state.inMeetingEndTimers.has(id)).toBe(false);
+    expect(state.scheduledEventData.has(id)).toBe(false);
+    expect(title.mock.calls).toEqual([[null]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("survives a poll without being torn down and restarted", () => {
+    const event = createMockEvent({
+      id,
+      title: "On call",
+      startDate: asTestIsoUtc(new Date(Date.now() - DAY).toISOString()),
+      endDate: asTestIsoUtc(new Date(endMs).toISOString()),
+    });
+    state.scheduledEventData.clear();
+    scheduleEvents(runtime, [event]);
+    const interval = state.inMeetingIntervals.get(id);
+    const endTimer = state.inMeetingEndTimers.get(id);
+    vi.advanceTimersByTime(2 * 60_000);
+
+    scheduleEvents(runtime, [event]);
+
+    expect(interval).toBeDefined();
+    expect(state.inMeetingIntervals.get(id)).toBe(interval);
+    expect(state.inMeetingEndTimers.get(id)).toBe(endTimer);
+  });
+
+  it("ignores a leftover hop after the event was rescheduled", () => {
+    const timeouts = vi.spyOn(globalThis, "setTimeout");
+    startInMeetingCountdown(id, { title: "On call", endMs });
+    const hop = timeouts.mock.calls[0]?.[0];
+    if (typeof hop !== "function") throw new Error("missing end timer callback");
+    clearInMeetingState(runtime.state, id);
+    expect(vi.getTimerCount()).toBe(0);
+    const newer = makeSnapshot({ title: "On call", endMs: endMs + DAY });
+    state.scheduledEventData.set(id, newer);
+
+    hop();
+
+    expect(state.scheduledEventData.get(id)).toBe(newer);
+    expect(vi.getTimerCount()).toBe(0);
+    timeouts.mockRestore();
+  });
+
+  it.each([
+    ["clearAllDisplayTimers", () => clearAllDisplayTimers()],
+    ["suspendAutomation", () => suspendAutomation(runtime)],
+  ])("is cancelled mid-hop by %s", (_name, cancel) => {
+    startInMeetingCountdown(id, { title: "On call", endMs });
+    vi.advanceTimersByTime(25 * DAY);
+    expect(state.inMeetingEndTimers.size).toBe(1);
+
+    cancel();
+
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

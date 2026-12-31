@@ -1,5 +1,9 @@
 import type { EventId } from "../../domain/entities/brand.js";
 import type { SchedulerRuntime } from "./runtime.js";
+import { isInMeetingTitleActive } from "./state/index.js";
+
+/** Longest delay `setTimeout` honours. Anything above it fires after 1 ms. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Determine which event should own the tray title.
@@ -9,9 +13,7 @@ import type { SchedulerRuntime } from "./runtime.js";
 export function resolveActiveTitleEvent(runtime: SchedulerRuntime): void {
   const { state } = runtime;
   // In-meeting events take priority — don't overwrite
-  if (state.activeInMeetingEventId && state.inMeetingIntervals.has(state.activeInMeetingEventId)) {
-    return;
-  }
+  if (isInMeetingTitleActive(state)) return;
 
   // Skip resolution when nothing changed — cached activeTitleEventId is still valid
   if (!state.titleDirty && state.activeTitleEventId !== null) return;
@@ -63,6 +65,8 @@ export function resolveActiveInMeetingEvent(runtime: SchedulerRuntime): void {
     }
   }
 
+  // Upcoming titles were held back while a meeting ran, so show the next one afresh.
+  if (state.inMeetingDirty) state.titleDirty = true;
   state.inMeetingDirty = false;
   state.activeInMeetingEventId = bestId;
 
@@ -152,13 +156,33 @@ export function startInMeetingCountdown(
 
   console.log(`[scheduler] In-meeting countdown started for "${data.title}"`);
 
-  // Set timer to clear at meeting end. Capture endMs so a stale end timer
-  // (from a previous occurrence of this id) cannot delete a newer snapshot.
-  const endHandle = setTimeout(() => {
-    finishInMeetingCountdown(runtime, eventId, capturedEndMs, data.title);
-  }, data.endMs - now);
+  armEndTimer(runtime, eventId, capturedEndMs, data.title);
+}
 
-  state.inMeetingEndTimers.set(eventId, endHandle);
+/**
+ * Finish the countdown at the meeting end, in several hops when the end is far away.
+ * Capture endMs so a stale end timer (from a previous occurrence of this id) cannot
+ * delete a newer snapshot.
+ */
+function armEndTimer(
+  runtime: SchedulerRuntime,
+  eventId: EventId,
+  capturedEndMs: number,
+  title: string,
+): void {
+  const { inMeetingEndTimers } = runtime.state;
+  const remainingMs = capturedEndMs - Date.now();
+  const handle = setTimeout(
+    () => {
+      if (remainingMs <= MAX_TIMEOUT_MS) {
+        finishInMeetingCountdown(runtime, eventId, capturedEndMs, title);
+      } else if (inMeetingEndTimers.get(eventId) === handle) {
+        armEndTimer(runtime, eventId, capturedEndMs, title);
+      }
+    },
+    Math.min(remainingMs, MAX_TIMEOUT_MS),
+  );
+  inMeetingEndTimers.set(eventId, handle);
 }
 
 /**
