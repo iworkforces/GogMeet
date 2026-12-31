@@ -34,6 +34,7 @@ import {
   clearPackageInfoCache,
   isPackageInfoLoaded,
 } from "../../src/main/utils/packageInfo.js";
+import { captureLog } from "../helpers/main-log.js";
 import { readFileSync } from "fs";
 
 const mockReadFileSync = vi.mocked(readFileSync);
@@ -90,7 +91,9 @@ describe("getPackageInfo", () => {
     mockReadFileSync.mockImplementation(() => {
       throw new Error("ENOENT");
     });
+    const lines = captureLog();
     const info = getPackageInfo();
+    expect(lines).toEqual(["[error] (main) package-info-failed error=Error message=[redacted]"]);
     expect(info.name).toBe("gogmeet");
     expect(info.productName).toBe("GogMeet");
     expect(info.version).toBe("1.0.0");

@@ -8,8 +8,8 @@ import { app } from "electron";
 import path from "path";
 import { readFileSync } from "fs";
 import { err, type AppResult } from "../../domain/entities/result.js";
-import { formatAppError } from "../../domain/entities/errors.js";
 import { parseJsonObject } from "../../domain/entities/parse-json.js";
+import { mainLog } from "./log.js";
 
 /**
  * Package.json structure with commonly used fields
@@ -76,13 +76,13 @@ export function getPackageInfo(): Readonly<PackageInfo> {
     try {
       pkgContent = readFileSync(pkgPath, "utf-8");
     } catch (error) {
-      console.error("[PackageInfo] Failed to load package.json:", error);
+      mainLog.error("package-info-failed", { error });
       packageInfo = fallbackPackageInfo();
       return Object.freeze(packageInfo);
     }
     const result = parseJsonObject(pkgContent, "package.json", validatePackageInfo);
     if (!result.ok) {
-      console.error("[PackageInfo] Failed to load package.json:", formatAppError(result.error));
+      mainLog.error("package-info-failed", { reason: result.error.kind });
       packageInfo = fallbackPackageInfo();
     } else {
       packageInfo = result.value;
