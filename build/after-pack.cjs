@@ -1,9 +1,11 @@
 /**
- * after-pack.cjs — macOS binary optimizations
+ * after-pack.cjs — macOS calendar helper and binary optimizations
  *
- * This hook runs after Electron packages the app but before DMG/NSIS creation.
- * On macOS it strips debug symbols and removes unused locale files to reduce
- * app size. On non-darwin platforms it no-ops (Windows layout is not .app).
+ * This hook runs after Electron packages the app but before signing and DMG/NSIS
+ * creation. On macOS it builds the calendar helper for the architecture of the app,
+ * strips debug symbols from the framework and the main executable, removes unused
+ * locale files, and adds the minimum system version to the update feed.
+ * On non-darwin platforms it no-ops (Windows layout is not .app).
  *
  * Runs for both ARM64 and x64 macOS builds.
  */
@@ -11,11 +13,22 @@ const { execSync } = require("node:child_process");
 const { join } = require("node:path");
 const { rm, readdir } = require("node:fs/promises");
 
-// Arch enum from electron-builder: ia32=0, x64=1, armv7l=2, arm64=3, universal=4
-const ARCH_ARM64 = 3;
+/** electron-builder's Arch enum, for the two architectures that GogMeet ships on macOS. */
+const ARCH_NAMES = { 1: "x64", 3: "arm64" };
 
+/**
+ * macOS 13, the oldest system Electron starts on, as the Darwin version that
+ * electron-updater compares with os.release(). Keep it in step with
+ * mac.minimumSystemVersion in electron-builder.yml, which is the marketing version.
+ */
+const MINIMUM_DARWIN_VERSION = "22.0.0";
 
-exports.default = async function(context) {
+async function buildCalendarHelper(appPath, arch) {
+  const { buildPackagedHelper } = await import("../scripts/swift-helper-package.mjs");
+  await buildPackagedHelper(appPath, arch);
+}
+
+exports.default = async function(context, buildHelper = buildCalendarHelper) {
   // Windows/Linux packages use a different layout; stripping targets macOS .app only.
   if (context.electronPlatformName !== "darwin") {
     console.log(
@@ -24,10 +37,15 @@ exports.default = async function(context) {
     return;
   }
 
-  const archLabel =
-    context.arch === ARCH_ARM64 || context.arch === "arm64"
-      ? "ARM64"
-      : "x64";
+  // electron-builder copies releaseInfo into latest-mac.yml, but its config schema
+  // does not accept this field. Installs on older systems then skip the update.
+  const { config, platformSpecificBuildOptions } = context.packager;
+  platformSpecificBuildOptions.releaseInfo = {
+    ...(platformSpecificBuildOptions.releaseInfo ?? config.releaseInfo),
+    minimumSystemVersion: MINIMUM_DARWIN_VERSION,
+  };
+
+  const arch = ARCH_NAMES[context.arch];
 
   const appOutDir = context.appOutDir;
 
@@ -35,7 +53,12 @@ exports.default = async function(context) {
   const appPath = join(appOutDir, `${appName}.app`);
   const frameworksDir = join(appPath, "Contents", "Frameworks");
 
-  console.log(`\n[after-pack] ${archLabel} binary optimizations starting...`);
+  // Before signing, so that the helper is signed with the app. A failure ends the build.
+  console.log(`\n[after-pack] Building the ${arch} calendar helper...`);
+  await buildHelper(appPath, arch);
+  console.log("[after-pack] ✓ Added the calendar helper");
+
+  console.log(`[after-pack] ${arch} binary optimizations starting...`);
 
   // 1. Remove .DS_Store and AppleDouble files
   try {
@@ -83,36 +106,7 @@ exports.default = async function(context) {
     );
   }
 
-  // 3. Strip helper apps
-  const helpers = [
-    "Electron Helper",
-    "Electron Helper (Renderer)",
-    "Electron Helper (GPU)",
-    "Electron Helper (Plugin)",
-  ];
-
-  let strippedHelpers = 0;
-  for (const helper of helpers) {
-    const helperPath = join(
-      frameworksDir,
-      `${helper}.app`,
-      "Contents",
-      "MacOS",
-      helper,
-    );
-    try {
-      execSync(`strip -x -S "${helperPath}"`, { stdio: "pipe" });
-      strippedHelpers++;
-    } catch {
-      /* Helper may not exist in this Electron version */
-    }
-  }
-
-  if (strippedHelpers > 0) {
-    console.log(`[after-pack] ✓ Stripped ${strippedHelpers} helper apps`);
-  }
-
-  // 4. Strip main executable
+  // 3. Strip main executable
   const mainExe = join(appPath, "Contents", "MacOS", appName);
   try {
     execSync(`strip -x -S "${mainExe}"`, { stdio: "pipe" });
@@ -121,7 +115,7 @@ exports.default = async function(context) {
     /* ignore */
   }
 
-  // 5. Remove unused locale files from Electron Framework
+  // 4. Remove unused locale files from Electron Framework
   const frameworkResourcesDir = join(
     frameworksDir,
     "Electron Framework.framework",
@@ -153,7 +147,7 @@ exports.default = async function(context) {
     /* Resources dir may not exist or have different structure */
   }
 
-  // 6. Report final app bundle size
+  // 5. Report final app bundle size
   try {
     const appSize = execSync(`du -sh "${appPath}" 2>/dev/null | cut -f1`, {
       encoding: "utf-8",
@@ -163,5 +157,5 @@ exports.default = async function(context) {
     /* ignore */
   }
 
-  console.log(`[after-pack] ${archLabel} optimizations complete\n`);
+  console.log(`[after-pack] ${arch} optimizations complete\n`);
 };
