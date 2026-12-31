@@ -7,15 +7,17 @@ vi.mock("electron", () => ({
   Notification: {
     isSupported: vi.fn(),
   },
-  dialog: {
-    showMessageBox: vi.fn(),
-  },
+  // The mock has no `dialog`: a message box without a window stops the main process on macOS.
   shell: {
     openExternal: vi.fn(),
   },
   app: {
     getPath: vi.fn().mockReturnValue("/tmp/gogmeet-notification-test"),
   },
+}));
+
+vi.mock("../../src/main/windows/update-window.js", () => ({
+  presentUpdateDialog: vi.fn(),
 }));
 
 // Define the same path for use in tests
@@ -26,8 +28,10 @@ import {
   checkNotificationPermission,
   getNotificationSettingsDeepLink,
 } from "../../src/main/system/notification.js";
-import { Notification, dialog, shell } from "electron";
+import { Notification, shell } from "electron";
+import { presentUpdateDialog } from "../../src/main/windows/update-window.js";
 import { isWin32 } from "../../src/main/platform/os.js";
+import { captureLog } from "../helpers/main-log.js";
 
 describe("notification", () => {
   const deepLink = getNotificationSettingsDeepLink();
@@ -60,7 +64,7 @@ describe("notification", () => {
       await checkNotificationPermission();
 
       // Should not show any dialog
-      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(presentUpdateDialog).not.toHaveBeenCalled();
     });
 
     it("skips and marks asked if notifications not supported", async () => {
@@ -69,7 +73,7 @@ describe("notification", () => {
       await checkNotificationPermission();
 
       // Should not show dialog
-      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(presentUpdateDialog).not.toHaveBeenCalled();
       // Should have created the flag file
       expect(existsSync(join(MOCK_USER_DATA_PATH, ".notification-asked"))).toBe(
         true,
@@ -78,32 +82,32 @@ describe("notification", () => {
 
     it("opens system settings when user clicks button 0", async () => {
       vi.mocked(Notification.isSupported).mockReturnValue(true);
-      vi.mocked(dialog.showMessageBox).mockResolvedValue({
+      vi.mocked(presentUpdateDialog).mockResolvedValue({
         response: 0,
       } as never);
       vi.mocked(shell.openExternal).mockResolvedValue(undefined as never);
 
       await checkNotificationPermission();
 
-      expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+      expect(presentUpdateDialog).toHaveBeenCalledTimes(1);
       expect(shell.openExternal).toHaveBeenCalledWith(deepLink.primary);
     });
 
     it("does nothing when user clicks button 1 (Skip)", async () => {
       vi.mocked(Notification.isSupported).mockReturnValue(true);
-      vi.mocked(dialog.showMessageBox).mockResolvedValue({
+      vi.mocked(presentUpdateDialog).mockResolvedValue({
         response: 1,
       } as never);
 
       await checkNotificationPermission();
 
-      expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+      expect(presentUpdateDialog).toHaveBeenCalledTimes(1);
       expect(shell.openExternal).not.toHaveBeenCalled();
     });
 
     it("marks as asked via writeFileSync after showing dialog", async () => {
       vi.mocked(Notification.isSupported).mockReturnValue(true);
-      vi.mocked(dialog.showMessageBox).mockResolvedValue({
+      vi.mocked(presentUpdateDialog).mockResolvedValue({
         response: 1,
       } as never);
 
@@ -132,13 +136,13 @@ describe("notification", () => {
 
     it("shows dialog with correct options when notifications are supported", async () => {
       vi.mocked(Notification.isSupported).mockReturnValue(true);
-      vi.mocked(dialog.showMessageBox).mockResolvedValue({
+      vi.mocked(presentUpdateDialog).mockResolvedValue({
         response: 1,
       } as never);
 
       await checkNotificationPermission();
 
-      expect(dialog.showMessageBox).toHaveBeenCalledWith(
+      expect(presentUpdateDialog).toHaveBeenCalledWith(
         expect.objectContaining({
           type: "info",
           buttons: [deepLink.openButton, "Skip"],
@@ -151,7 +155,7 @@ describe("notification", () => {
 
     it("falls back to general System Settings when notification pane URL fails", async () => {
       vi.mocked(Notification.isSupported).mockReturnValue(true);
-      vi.mocked(dialog.showMessageBox).mockResolvedValue({
+      vi.mocked(presentUpdateDialog).mockResolvedValue({
         response: 0,
       } as never);
       // First openExternal call rejects, triggering fallback
@@ -160,6 +164,7 @@ describe("notification", () => {
       );
       // Fallback call succeeds
       vi.mocked(shell.openExternal).mockResolvedValueOnce(undefined as never);
+      const lines = captureLog();
 
       await checkNotificationPermission();
 
@@ -169,6 +174,9 @@ describe("notification", () => {
       });
       expect(shell.openExternal).toHaveBeenNthCalledWith(1, deepLink.primary);
       expect(shell.openExternal).toHaveBeenNthCalledWith(2, deepLink.fallback);
+      expect(lines).toEqual([
+        "[error] (system) notification-settings-failed error=Error message=[redacted]",
+      ]);
     });
 
     it("marks as asked even when notifications are not supported", async () => {
@@ -179,7 +187,7 @@ describe("notification", () => {
       await checkNotificationPermission();
 
       // Dialog should never have been shown
-      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+      expect(presentUpdateDialog).not.toHaveBeenCalled();
     });
   });
 

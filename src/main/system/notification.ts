@@ -1,8 +1,10 @@
-import { Notification, dialog, shell, app } from "electron";
+import { Notification, shell, app } from "electron";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { isWin32 } from "../platform/os.js";
+import { systemLog } from "../utils/log.js";
+import { presentUpdateDialog } from "../windows/update-window.js";
 
 /** Path to store notification permission status */
 function getPermissionFlagPath(): string {
@@ -70,8 +72,8 @@ export async function checkNotificationPermission(): Promise<void> {
 
   const deepLink = getNotificationSettingsDeepLink();
 
-  // Show dialog asking user to enable notifications
-  const { response } = await dialog.showMessageBox({
+  // Not `dialog.showMessageBox`: without a window it stops the main process on macOS.
+  const { response } = await presentUpdateDialog({
     type: "info",
     buttons: [deepLink.openButton, "Skip"],
     defaultId: 0,
@@ -83,7 +85,7 @@ export async function checkNotificationPermission(): Promise<void> {
 
   if (response === 0) {
     shell.openExternal(deepLink.primary).catch((err: unknown) => {
-      console.error(`[notification] Failed to open ${deepLink.settingsName}:`, err);
+      systemLog.error("notification-settings-failed", { error: err });
       // Fallback: open general settings root for the platform
       shell.openExternal(deepLink.fallback).catch(() => {});
     });
