@@ -38,10 +38,16 @@ const loopback = await vi.hoisted(async () => {
     readonly show = vi.fn(() => {
       this.visible = true;
     });
+    readonly showInactive = vi.fn(() => {
+      this.visible = true;
+    });
     readonly hide = vi.fn(() => {
       this.visible = false;
     });
+    readonly isFocused = vi.fn(() => false);
     readonly setSize = vi.fn();
+    readonly setContentSize = vi.fn();
+    readonly removeMenu = vi.fn();
     readonly setAlwaysOnTop = vi.fn();
     readonly setVisibleOnAllWorkspaces = vi.fn();
     readonly loadURL = vi.fn(async () => undefined);
@@ -121,7 +127,7 @@ const loopback = await vi.hoisted(async () => {
     },
     shell: { openExternal: vi.fn(async (_url: string) => undefined) },
     Notification: vi.fn(),
-    safeStorage: { isEncryptionAvailable: () => false },
+    safeStorage: { isAsyncEncryptionAvailable: async () => false },
   };
   return { electron, windows, pushes, invokes, sends, listeners };
 });
@@ -564,4 +570,62 @@ describe("alert presentation main/preload/renderer loopback", () => {
     expect(win.hide).not.toHaveBeenCalled();
     expect(document.getElementById("join-error")).toBeNull();
   });
+
+  it("measures the layout height once the card is there, while its entry still scales it", async () => {
+    const { win, replace } = await setup();
+    win.setSize.mockClear();
+    win.setContentSize.mockClear();
+    win.show.mockClear();
+    await replace();
+    // The page can run the measurement before it handles the alert.
+    expect(win.show).not.toHaveBeenCalled();
+    deliver(latestWire());
+    const card = alertCard();
+    card.style.height = "300.4px";
+    card.style.transform = "scale(0.92)";
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 436, 276.4));
+    document.getElementById("app")!.style.padding = "24px 32px 12px";
+    await flush();
+    const resize = process.platform === "darwin" ? win.setSize : win.setContentSize;
+    expect(resize).toHaveBeenCalledExactlyOnceWith(500, 337, false);
+    expect(win.show).toHaveBeenCalledOnce();
+  });
+
+  it.each(["dismissal", "join"] as const)(
+    "keeps the next alert when a late %s arrives from one that gave way",
+    async (action) => {
+      // Given B took A's turn while the page still holds A's functions.
+      vi.setSystemTime(new Date("2026-10-02T09:55:00Z"));
+      const { api, eventA, cancel, win, wireA, dismissA } = await setup();
+      const { showAlert } = await import("../../src/main/windows/alert-window.js");
+      const dismissB = vi.fn();
+      showAlert(
+        { ...eventA, id: asTestEventId("alert-B"), title: "Origin B" },
+        dismissB,
+        undefined,
+        () => true,
+      );
+      await vi.advanceTimersByTimeAsync(10_001);
+      const wireB = latestWire();
+      expect(wireB.payload.id).toBe("alert-B");
+      expect(wireB.epoch).toBeGreaterThan(wireA.epoch);
+      const hideCount = win.hide.mock.calls.length;
+      // When the page answers with A's epoch.
+      if (action === "dismissal") api.alert.notifyDismissed(eventA.id);
+      else expect((await api.app.joinMeeting(eventA.id)).ok).toBe(true);
+      await vi.advanceTimersByTimeAsync(300);
+      // Then B stays up, and only a join has touched A's meeting.
+      expect(win.hide).toHaveBeenCalledTimes(hideCount);
+      expect(dismissA).not.toHaveBeenCalled();
+      expect(dismissB).not.toHaveBeenCalled();
+      expect(cancel.mock.calls).toEqual(action === "join" ? [[eventA.id]] : []);
+      expect(latestWire()).toBe(wireB);
+      // And B still answers to its own epoch.
+      deliver(wireB);
+      button("dismiss").click();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(dismissB).toHaveBeenCalledOnce();
+      expect(dismissA).not.toHaveBeenCalled();
+    },
+  );
 });
