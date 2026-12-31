@@ -1,7 +1,8 @@
 import type { MeetingEvent } from "../../../domain/entities/meeting-event.js";
 import type { EventId } from "../../../domain/entities/brand.js";
 import type { AppSettings } from "../../../domain/entities/settings.js";
-import { isLateJoinEligible } from "../late-join.js";
+import { browserOpenDeadlineMs, isLateJoinEligible, TIMER_TOLERANCE_MS } from "../late-join.js";
+import { suppressesStart } from "../state/state-timers.js";
 import type {
   PlanScheduleOptions,
   ScheduleAction,
@@ -18,6 +19,19 @@ export function getOpenBeforeMs(settings: AppSettings): number {
 /** Don't schedule events that start more than this far in the future */
 export const MAX_SCHEDULE_AHEAD_MS: number = 24 * 60 * 60 * 1000;
 
+/** How long before meeting start to show the tray title */
+export const TITLE_BEFORE_MS: number = 30 * 60 * 1000;
+
+/** One event's times, plus what already happened for this exact start. */
+interface Occasion {
+  readonly event: MeetingEvent;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly openAtMs: number;
+  readonly opened: boolean;
+  readonly alerted: boolean;
+}
+
 /**
  * Pure scheduling decisions for a poll of meeting events.
  * No Electron, no timers, no mutation of scheduler state.
@@ -31,7 +45,6 @@ export function planSchedule(
 ): SchedulePlan {
   const actions: ScheduleAction[] = [];
   const activeIds = new Set<EventId>();
-  const graceMs = options.lateJoinGraceMs;
 
   for (const event of events) {
     if (event.isAllDay) continue;
@@ -39,32 +52,24 @@ export function planSchedule(
     const startMs = new Date(event.startDate).getTime();
     const endMs = new Date(event.endDate).getTime();
     const openAtMs = startMs - getOpenBeforeMs(settings);
-    const delayMs = openAtMs - nowMs;
 
-    if (
-      planInProgressEvent(
-        event,
-        startMs,
-        endMs,
-        nowMs,
-        settings,
-        graceMs,
-        snapshot,
-        activeIds,
-        actions,
-      )
-    ) {
-      continue;
-    }
-
-    if (delayMs > MAX_SCHEDULE_AHEAD_MS) continue;
+    if (startMs <= nowMs && endMs <= nowMs) continue;
+    if (openAtMs - nowMs > MAX_SCHEDULE_AHEAD_MS) continue;
 
     activeIds.add(event.id);
+    const occasion: Occasion = {
+      event,
+      startMs,
+      endMs,
+      openAtMs,
+      ...planFiredEntries(event.id, startMs, snapshot, actions),
+    };
 
-    const skip = planSkipOrReschedule(event, startMs, endMs, openAtMs, snapshot, actions);
-    if (skip) continue;
-
-    planFutureTimers(event, delayMs, openAtMs, startMs, endMs, nowMs, settings, snapshot, actions);
+    if (startMs <= nowMs) {
+      planInProgressEvent(occasion, nowMs, settings, options.lateJoinGraceMs, snapshot, actions);
+    } else if (!planKnownEvent(occasion, nowMs, snapshot, actions)) {
+      planFutureTimers(occasion, nowMs, settings, actions);
+    }
   }
 
   const previousActiveIds = snapshot.previousActiveIds;
@@ -82,45 +87,60 @@ export function planSchedule(
   return { actions, activeIds };
 }
 
-function planInProgressEvent(
-  event: MeetingEvent,
+/** Clear entries that fired for another start and report which ones still apply. */
+function planFiredEntries(
+  eventId: EventId,
   startMs: number,
-  endMs: number,
+  snapshot: ScheduleSnapshot,
+  actions: ScheduleAction[],
+): Pick<Occasion, "opened" | "alerted"> {
+  const opened = snapshot.firedEvents.get(eventId);
+  const alerted = snapshot.alertFiredEvents.get(eventId);
+  const fired = {
+    opened: opened !== undefined && suppressesStart(opened, startMs),
+    alerted: alerted !== undefined && suppressesStart(alerted, startMs),
+  };
+  if (opened !== undefined && !fired.opened) actions.push({ type: "clear-fired", eventId });
+  if (alerted !== undefined && !fired.alerted) {
+    actions.push({ type: "clear-alert-fired", eventId });
+  }
+  return fired;
+}
+
+function planInProgressEvent(
+  occasion: Occasion,
   nowMs: number,
   settings: AppSettings,
   graceMs: number,
   snapshot: ScheduleSnapshot,
-  activeIds: Set<EventId>,
   actions: ScheduleAction[],
-): boolean {
-  if (startMs > nowMs) return false;
-  if (endMs <= nowMs) return true;
+): void {
+  const { event, startMs, endMs, openAtMs, opened } = occasion;
+  const prev = snapshot.scheduledEventData.get(event.id);
+  // Timers armed for another start or link would act on the wrong meeting.
+  const timersCurrent =
+    prev === undefined || (prev.startMs === startMs && prev.meetUrl === event.meetUrl);
 
   const lateJoin =
     settings.autoOpenEnabled &&
     isLateJoinEligible(event, startMs, endMs, nowMs, graceMs, {
       firedEvents: snapshot.firedEvents,
     });
-  const hasPendingBrowserOpen = snapshot.pendingBrowserIds.has(event.id);
-  const preserveBrowserTimer =
-    lateJoin ||
-    (hasPendingBrowserOpen &&
-      !snapshot.firedEvents.has(event.id) &&
-      graceMs > 0 &&
-      startMs <= nowMs &&
-      nowMs < startMs + graceMs &&
-      !!event.meetUrl &&
-      !event.isAllDay);
+  // Without a link only an on-time notification is left to show, so grace does not apply.
+  const openDeadlineMs = browserOpenDeadlineMs(openAtMs, startMs, event.meetUrl ? graceMs : 0);
+  const keepBrowserTimer =
+    snapshot.pendingBrowserIds.has(event.id) && timersCurrent && !opened && nowMs < openDeadlineMs;
 
-  if (!preserveBrowserTimer) {
+  if (!keepBrowserTimer) {
     actions.push({ type: "cancel-browser", eventId: event.id });
   }
-  actions.push({ type: "cancel-alert", eventId: event.id });
+  // An alert due at the start is still about to fire when a poll lands on that instant.
+  if (!timersCurrent || nowMs >= startMs + TIMER_TOLERANCE_MS) {
+    actions.push({ type: "cancel-alert", eventId: event.id });
+  }
   actions.push({ type: "cancel-title", eventId: event.id });
 
-  // Match post-cancel timer map: only arm if no preserved pending browser timer.
-  const stillPendingBrowser = preserveBrowserTimer && snapshot.pendingBrowserIds.has(event.id);
-  if (lateJoin && !stillPendingBrowser) {
+  if (lateJoin && !keepBrowserTimer) {
     actions.push({
       type: "arm-browser",
       event,
@@ -133,12 +153,6 @@ function planInProgressEvent(
     });
   }
 
-  activeIds.add(event.id);
-
-  if (!snapshot.firedEvents.has(event.id)) {
-    actions.push({ type: "clear-alert-fired", eventId: event.id });
-  }
-
   if (!snapshot.inMeetingIds.has(event.id)) {
     actions.push({
       type: "start-in-meeting",
@@ -149,73 +163,63 @@ function planInProgressEvent(
       startMs,
       endMs,
     });
-  } else {
+  } else if (prev && prev.endMs !== endMs) {
     // Already in-meeting: resync if calendar end (or identity fields) changed.
-    const prev = snapshot.scheduledEventData.get(event.id);
-    if (prev && prev.endMs !== endMs) {
-      actions.push({ type: "clear-in-meeting", eventId: event.id });
-      actions.push({
-        type: "start-in-meeting",
-        eventId: event.id,
+    actions.push({ type: "clear-in-meeting", eventId: event.id });
+    actions.push({
+      type: "start-in-meeting",
+      eventId: event.id,
+      title: event.title,
+      meetUrl: event.meetUrl,
+      openAtMs: startMs,
+      startMs,
+      endMs,
+    });
+  } else if (
+    prev &&
+    (prev.title !== event.title || prev.meetUrl !== event.meetUrl || prev.startMs !== startMs)
+  ) {
+    actions.push({
+      type: "update-snapshot",
+      eventId: event.id,
+      snapshot: {
         title: event.title,
         meetUrl: event.meetUrl,
         openAtMs: startMs,
         startMs,
         endMs,
-      });
-    } else if (
-      prev &&
-      (prev.title !== event.title || prev.meetUrl !== event.meetUrl || prev.startMs !== startMs)
-    ) {
-      actions.push({
-        type: "update-snapshot",
-        eventId: event.id,
-        snapshot: {
-          title: event.title,
-          meetUrl: event.meetUrl,
-          openAtMs: startMs,
-          startMs,
-          endMs,
-        },
-      });
-    }
+      },
+    });
   }
-
-  return true;
 }
 
 /**
- * @returns true if the event should be skipped (already handled, no timer re-arm).
+ * Reconcile an upcoming event with the snapshot from an earlier poll.
+ * @returns true when its open and alert timers can stay as they are.
  */
-function planSkipOrReschedule(
-  event: MeetingEvent,
-  startMs: number,
-  endMs: number,
-  openAtMs: number,
+function planKnownEvent(
+  occasion: Occasion,
+  nowMs: number,
   snapshot: ScheduleSnapshot,
   actions: ScheduleAction[],
 ): boolean {
-  if (snapshot.firedEvents.has(event.id)) {
-    const prevData = snapshot.scheduledEventData.get(event.id);
-    if (prevData && prevData.startMs !== startMs) {
-      actions.push({ type: "clear-fired", eventId: event.id });
-      actions.push({ type: "clear-alert-fired", eventId: event.id });
-    } else {
-      return true;
-    }
+  const { event, startMs, endMs, openAtMs } = occasion;
+  const prev = snapshot.scheduledEventData.get(event.id);
+  if (!prev) return false;
+
+  if (prev.startMs !== startMs) {
+    actions.push({ type: "cancel-browser", eventId: event.id });
+    actions.push({ type: "cancel-alert", eventId: event.id });
+    actions.push({ type: "cancel-title", eventId: event.id });
+    actions.push({ type: "clear-in-meeting", eventId: event.id });
+    actions.push({ type: "delete-snapshot", eventId: event.id });
+    return false;
   }
 
-  const prevData = snapshot.scheduledEventData.get(event.id);
-  if (!prevData) return false;
+  const titleChanged = prev.title !== event.title;
+  const occasionChanged = prev.meetUrl !== event.meetUrl || prev.openAtMs !== openAtMs;
 
-  const timeChanged = prevData.startMs !== startMs;
-  const titleChanged = prevData.title !== event.title;
-  const urlChanged = prevData.meetUrl !== event.meetUrl;
-  const openAtChanged = prevData.openAtMs !== openAtMs;
-
-  if (!timeChanged && !titleChanged && !urlChanged && !openAtChanged) return true;
-
-  if (!timeChanged) {
+  if (titleChanged || occasionChanged) {
     const snapshotUpdate: ScheduledEventSnapshot = {
       title: event.title,
       meetUrl: event.meetUrl,
@@ -224,41 +228,31 @@ function planSkipOrReschedule(
       endMs,
     };
     actions.push({ type: "update-snapshot", eventId: event.id, snapshot: snapshotUpdate });
-
-    if (urlChanged || openAtChanged) {
-      actions.push({ type: "cancel-browser", eventId: event.id });
-      actions.push({ type: "cancel-alert", eventId: event.id });
-      return false;
-    }
-
-    if (snapshot.activeTitleEventId === event.id) {
-      actions.push({ type: "update-title-only", eventId: event.id, title: event.title, startMs });
-    }
-    return true;
   }
 
-  actions.push({ type: "cancel-browser", eventId: event.id });
-  actions.push({ type: "cancel-alert", eventId: event.id });
-  actions.push({ type: "cancel-title", eventId: event.id });
-  actions.push({ type: "clear-in-meeting", eventId: event.id });
-  actions.push({ type: "delete-snapshot", eventId: event.id });
-  actions.push({ type: "clear-fired", eventId: event.id });
-  actions.push({ type: "clear-alert-fired", eventId: event.id });
-  return false;
+  if (occasionChanged) {
+    actions.push({ type: "cancel-browser", eventId: event.id });
+    actions.push({ type: "cancel-alert", eventId: event.id });
+    return false;
+  }
+
+  if (titleChanged && snapshot.activeTitleEventId === event.id) {
+    actions.push({ type: "update-title-only", eventId: event.id, title: event.title, startMs });
+  } else if (startMs - nowMs <= TITLE_BEFORE_MS && !snapshot.armedTitleIds.has(event.id)) {
+    // A run of poll errors stops the countdown but leaves the snapshot in place.
+    actions.push(armTitle(occasion, nowMs));
+  }
+  return true;
 }
 
 function planFutureTimers(
-  event: MeetingEvent,
-  delayMs: number,
-  openAtMs: number,
-  startMs: number,
-  endMs: number,
+  occasion: Occasion,
   nowMs: number,
   settings: AppSettings,
-  snapshot: ScheduleSnapshot,
   actions: ScheduleAction[],
 ): void {
-  const effectiveDelay = Math.max(0, delayMs);
+  const { event, startMs, endMs, openAtMs, opened, alerted } = occasion;
+  const delayMs = Math.max(0, openAtMs - nowMs);
 
   // Snapshot is independent of browser open so title countdown, skip/idempotence,
   // and alert paths work when autoOpenEnabled is false.
@@ -271,22 +265,23 @@ function planFutureTimers(
   };
   actions.push({ type: "set-snapshot", eventId: event.id, snapshot: eventSnapshot });
 
-  if (settings.windowAlert && !snapshot.alertFiredEvents.has(event.id)) {
+  // Once the meeting was opened, announcing it again helps nobody.
+  if (settings.windowAlert && !alerted && !opened) {
     actions.push({
       type: "arm-alert",
       event,
-      delayMs: effectiveDelay,
+      delayMs,
       endMs,
       alertLeadMs: settings.alertLeadSeconds * 1000,
       openAtMs,
     });
   }
 
-  if (settings.autoOpenEnabled) {
+  if (settings.autoOpenEnabled && !opened) {
     actions.push({
       type: "arm-browser",
       event,
-      delayMs: effectiveDelay,
+      delayMs,
       openAtMs,
       startMs,
       endMs,
@@ -295,12 +290,16 @@ function planFutureTimers(
     });
   }
 
-  actions.push({
+  actions.push(armTitle(occasion, nowMs));
+}
+
+function armTitle({ event, startMs, endMs }: Occasion, nowMs: number): ScheduleAction {
+  return {
     type: "arm-title",
     eventId: event.id,
     eventTitle: event.title,
     startMs,
     endMs,
     nowMs,
-  });
+  };
 }

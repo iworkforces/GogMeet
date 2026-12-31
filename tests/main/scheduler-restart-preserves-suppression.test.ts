@@ -64,6 +64,31 @@ describe("SchedulerFacade restart suppression", () => {
     facade.stop();
   });
 
+  it("arms a meeting again when it moved while the restart dropped its snapshot", async () => {
+    const { context, event, facade } = restartFixture(true);
+    await facade.forcePoll({ reason: "user" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(context.open).toHaveBeenCalledOnce();
+    expect(showAlert).toHaveBeenCalledOnce();
+
+    const movedStart = Date.now() + 10 * 60_000;
+    context.refresh.mockResolvedValue({
+      publicationGeneration: 2,
+      result: okCalendarResult([
+        {
+          ...event,
+          startDate: asTestIsoUtc(new Date(movedStart).toISOString()),
+          endDate: asTestIsoUtc(new Date(movedStart + 60_000).toISOString()),
+        },
+      ]),
+    });
+    facade.restart();
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+
+    expect(context.open).toHaveBeenCalledTimes(2);
+    expect(showAlert).toHaveBeenCalledTimes(2);
+    facade.stop();
+  });
   it("preserves title cancellation bookkeeping during resource cleanup", () => {
     const state = createSchedulerState();
     const id = asTestEventId("cancelled");
