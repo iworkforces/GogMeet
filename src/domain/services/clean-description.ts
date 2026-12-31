@@ -3,7 +3,8 @@
  * Shared by EventKit (Swift) parse path and future cloud providers.
  */
 
-const HTML_TAG_RE = /<[^>]*>/g;
+/** Stops at the next `<`: scanning past it makes many unclosed `<` cost quadratic time. */
+const HTML_TAG_RE = /<[^<>]*>/g;
 const OUTLOOK_BORDER_RE = /^[-~:]+$/;
 const LONG_SEPARATOR_RE = /^[_\-*]{5,}$/;
 const OUTLOOK_BORDERED_RE = /^[*_][\s_\-*]+[*_]$/;
