@@ -39,6 +39,7 @@ import { app, ipcMain } from "electron";
 import { authorizedInvokeEvent } from "../helpers/ipc-sender.js";
 import { DEFAULT_SETTINGS } from "../../src/domain/entities/settings.js";
 import { testAppGraph } from "../helpers/app-graph.js";
+import { captureLog } from "../helpers/main-log.js";
 import { createJsonSettingsStore } from "../../src/main/infrastructure/settings/json-settings-store.js";
 
 const mockIpcMain = vi.mocked(ipcMain);
@@ -349,6 +350,7 @@ describe("registerSettingsHandlers", () => {
         const popover = liveWindow();
         const settings = liveWindow();
         mockGetSettingsWindow.mockReturnValue(settings);
+        const lines = captureLog();
         const handler = setHandler(
           popover,
           testAppGraph({
@@ -375,6 +377,9 @@ describe("registerSettingsHandlers", () => {
         expect(mockSyncAutoLaunch).not.toHaveBeenCalled();
         expect(popover.webContents.send).not.toHaveBeenCalled();
         expect(settings.webContents.send).not.toHaveBeenCalled();
+        expect(lines).toEqual([
+          "[warn] (settings) save-failed error=Error code=EISDIR message=[redacted]",
+        ]);
         await rm(path, { recursive: true });
         const recovered = await handler(authorizedEvent, { showCompletedTodayMeetings: true });
         expect(recovered).toEqual({ ...committed, showCompletedTodayMeetings: true });
@@ -393,8 +398,7 @@ describe("registerSettingsHandlers", () => {
         const popover = liveWindow();
         const settings = liveWindow();
         mockGetSettingsWindow.mockReturnValue(settings);
-        const error = new Error("effect failed");
-        const report = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        const lines = captureLog();
         const effects = {
           restart: mockRestartScheduler,
           forcePoll: mockForcePoll,
@@ -406,7 +410,7 @@ describe("registerSettingsHandlers", () => {
         const failing = effects[effect];
         if (!failing) throw new Error("Unknown effect fixture");
         failing.mockImplementation(() => {
-          throw error;
+          throw new Error("effect failed");
         });
         const partial =
           effect === "tray"
@@ -420,7 +424,9 @@ describe("registerSettingsHandlers", () => {
 
         // Then acknowledgement and the remaining independent deliveries survive.
         expect(result).toEqual(updated);
-        expect(report).toHaveBeenCalledWith(expect.stringContaining("SETTINGS_SET"), error);
+        expect(lines).toEqual([
+          "[error] (ipc) settings-effect-failed error=Error message=[redacted]",
+        ]);
         expect(mockSyncAutoLaunch).toHaveBeenCalledWith(true);
         expect(popover.webContents.send).toHaveBeenCalledOnce();
         expect(settings.webContents.send).toHaveBeenCalledOnce();
@@ -430,9 +436,8 @@ describe("registerSettingsHandlers", () => {
 
     it("reports rejected forcePoll without rejecting the committed acknowledgement", async () => {
       // Given an asynchronous refresh failure.
-      const error = new Error("refresh failed");
-      mockForcePoll.mockRejectedValue(error);
-      const report = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      mockForcePoll.mockRejectedValue(new Error("refresh failed"));
+      const lines = captureLog();
       const popover = liveWindow();
       const settings = liveWindow();
       mockGetSettingsWindow.mockReturnValue(settings);
@@ -447,7 +452,9 @@ describe("registerSettingsHandlers", () => {
 
       // Then the rejection is handled and independent deliveries still run.
       expect(result).toEqual(updated);
-      expect(report).toHaveBeenCalledWith(expect.stringContaining("SETTINGS_SET"), error);
+      expect(lines).toEqual([
+        "[error] (ipc) settings-poll-failed error=Error message=[redacted]",
+      ]);
       expect(mockSyncAutoLaunch).toHaveBeenCalledWith(true);
       expect(popover.webContents.send).toHaveBeenCalledOnce();
       expect(settings.webContents.send).toHaveBeenCalledOnce();

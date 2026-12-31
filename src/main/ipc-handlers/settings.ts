@@ -4,6 +4,7 @@ import type { AppGraph } from "../composition/app-graph.js";
 import { syncAutoLaunch } from "../system/auto-launch.js";
 import { DEFAULT_SETTINGS, type AppSettings } from "../../domain/entities/settings.js";
 import { forceTrayMenuRefresh } from "../tray.js";
+import { ipcLog } from "../utils/log.js";
 import { getSettingsWindow } from "../windows/settings-window.js";
 import { validateSender, typedHandle, typedSend } from "./shared.js";
 
@@ -28,10 +29,7 @@ function runCommittedEffect(effect: () => void): void {
   try {
     effect();
   } catch (err) {
-    console.error(
-      "[ipc] SETTINGS_SET post-commit effect error:",
-      err instanceof Error ? err : new Error(String(err)),
-    );
+    ipcLog.error("settings-effect-failed", { error: err });
   }
 }
 
@@ -58,10 +56,7 @@ export function registerSettingsHandlers(win: BrowserWindow, graph: AppGraph): v
           graph.scheduler.restart();
         } else if (typeof partial.showTomorrowMeetings === "boolean") {
           void graph.scheduler.forcePoll({ reason: "user" }).catch((err: unknown) => {
-            console.error(
-              "[ipc] SETTINGS_SET force-poll error:",
-              err instanceof Error ? err : new Error(String(err)),
-            );
+            ipcLog.error("settings-poll-failed", { error: err });
           });
         } else if (typeof partial.showCompletedTodayMeetings === "boolean") {
           // Display-only: rebuild tray immediately so completed history appears without a poll.
