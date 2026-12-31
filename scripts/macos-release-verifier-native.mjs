@@ -1,38 +1,27 @@
-import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { findOnlyApp } from "./macos-release-verifier-container.mjs";
 import {
+  MINIMUM_MACOS_VERSION,
   ReleaseVerificationError,
+  assertArchitecture,
   assertCodesignDisplay,
   assertEntitlements,
-  assertMainArchitecture,
+  assertHelperEntitlements,
+  assertHelperSignature,
+  assertMinimumSystemVersion,
   assertSwiftHelperResult,
 } from "./macos-release-verifier-helpers.mjs";
+import {
+  hashSwiftSources,
+  packagedHelperPaths,
+  readSwiftSources,
+} from "./swift-helper-package.mjs";
 
 const BUNDLE_ID = "com.ocworkforces.gogmeet";
-/** Unpacked EventKit helper — must match `resolveSwiftSourcePath` packaged layout. */
-const APP_EVENT_SOURCE_PATH = [
-  "Contents",
-  "Resources",
-  "app.asar.unpacked",
-  "src",
-  "main",
-  "googlemeet-events.swift",
-];
-/** Unpacked occurrence-identity helper — must match `resolveSwiftOccurrenceIdentitySourcePath`. */
-const APP_IDENTITY_SOURCE_PATH = [
-  "Contents",
-  "Resources",
-  "app.asar.unpacked",
-  "src",
-  "main",
-  "swift",
-  "event-occurrence-identity.swift",
-];
 const CACHE_WAIT_MS = 60_000;
 
 export function createCommandRunner(spawnProcess = spawn) {
@@ -74,6 +63,30 @@ export function createCommandRunner(spawnProcess = spawn) {
     });
 }
 
+/**
+ * The checks that need no signature: every app holds a Swift helper for its own
+ * architecture, built from the sources in the same app. Reads the ZIPs only, because
+ * electron-builder makes the DMG of an architecture from the same app folder.
+ */
+export async function verifyPackagedHelpers({ artifacts, distDir, run = createCommandRunner() }) {
+  const workDir = await mkdtemp(join(tmpdir(), "gogmeet-helper-verify-"));
+  try {
+    for (const artifact of artifacts.filter(({ format }) => format === "zip")) {
+      const containerDir = join(workDir, artifact.arch);
+      await mkdir(containerDir);
+      const appPath = await extractZip(join(distDir, artifact.name), containerDir, run);
+      await requirePackagedHelper({ appPath, arch: artifact.arch, run });
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}
+
+async function extractZip(zipPath, targetDir, run) {
+  await requireSuccess(run("ditto", ["-x", "-k", zipPath, targetDir]), "ditto");
+  return findOnlyApp(targetDir);
+}
+
 export async function verifyReleaseArtifacts(options) {
   const run = options.run ?? createCommandRunner();
   const launch = options.launch ?? launchApp;
@@ -88,11 +101,10 @@ export async function verifyReleaseArtifacts(options) {
       if (artifact.format === "dmg") {
         await verifyDmg({ artifactPath, containerDir, artifact, run });
       } else {
-        await requireSuccess(run("ditto", ["-x", "-k", artifactPath, containerDir]), "ditto");
-        const appPath = await findOnlyApp(containerDir);
+        const appPath = await extractZip(artifactPath, containerDir, run);
         await verifyApp({ appPath, arch: artifact.arch, run });
         if (artifact.arch === nativeArchitecture) {
-          await smokeSwiftRuntime({ appPath, workDir, run, launch });
+          await smokeSwiftRuntime({ appPath, arch: artifact.arch, workDir, run, launch });
           ranNativeSmoke = true;
         }
       }
@@ -147,7 +159,17 @@ async function verifyApp(options) {
   assertEntitlements(`${entitlements.stdout}\n${entitlements.stderr}`);
   const mainExecutable = join(options.appPath, "Contents", "MacOS", "GogMeet");
   const lipo = await requireSuccess(options.run("lipo", ["-archs", mainExecutable]), "lipo");
-  assertMainArchitecture(lipo.stdout, options.arch);
+  assertArchitecture("Main executable", lipo.stdout, options.arch);
+  const plistPath = join(options.appPath, "Contents", "Info.plist");
+  const minimum = await requireSuccess(
+    options.run("plutil", ["-extract", "LSMinimumSystemVersion", "raw", "-o", "-", plistPath]),
+    "plutil LSMinimumSystemVersion",
+  );
+  assertMinimumSystemVersion(
+    `LSMinimumSystemVersion of the ${options.arch} app`,
+    minimum.stdout.trim(),
+    MINIMUM_MACOS_VERSION,
+  );
   await requireSuccess(
     options.run("spctl", ["--assess", "--type", "execute", "--verbose=4", options.appPath]),
     "spctl assess",
@@ -156,17 +178,41 @@ async function verifyApp(options) {
     options.run("xcrun", ["stapler", "validate", options.appPath]),
     "xcrun stapler validate",
   );
-  await requireSwiftSource(options.appPath);
+  await requirePackagedHelper(options);
+  await requireHelperSignature({ ...options, appDisplay: `${display.stdout}\n${display.stderr}` });
 }
 
-async function requireSwiftSource(appPath) {
-  for (const relativeParts of [APP_EVENT_SOURCE_PATH, APP_IDENTITY_SOURCE_PATH]) {
-    const sourcePath = join(appPath, ...relativeParts);
-    const sourceStats = await stat(sourcePath);
-    if (!sourceStats.isFile()) {
-      throw new ReleaseVerificationError(`Missing unpacked Swift source: ${sourcePath}`);
+async function requirePackagedHelper({ appPath, arch, run }) {
+  const { helper, sourceHash, sources } = packagedHelperPaths(appPath, arch);
+  for (const path of [helper, sourceHash]) {
+    if (!(await fileExists(path))) {
+      throw new ReleaseVerificationError(
+        `Missing Swift helper in the ${arch} app: ${basename(path)}`,
+      );
     }
   }
+  const lipo = await requireSuccess(run("lipo", ["-archs", helper]), "lipo Swift helper");
+  assertArchitecture("Swift helper", lipo.stdout, arch);
+  await requireSourceHash(sources, sourceHash);
+}
+
+/** The deep check of the app only covers the helper as a resource file, not its own signature. */
+async function requireHelperSignature({ appPath, arch, run, appDisplay }) {
+  const { helper } = packagedHelperPaths(appPath, arch);
+  await requireSuccess(
+    run("codesign", ["--verify", "--strict", "--verbose=2", helper]),
+    "codesign verify Swift helper",
+  );
+  const display = await requireSuccess(
+    run("codesign", ["-dvv", helper]),
+    "codesign display Swift helper",
+  );
+  assertHelperSignature(`${display.stdout}\n${display.stderr}`, appDisplay);
+  const entitlements = await requireSuccess(
+    run("codesign", ["-d", "--entitlements", ":-", helper]),
+    "codesign entitlements Swift helper",
+  );
+  assertHelperEntitlements(`${entitlements.stdout}\n${entitlements.stderr}`);
 }
 
 async function smokeSwiftRuntime(options) {
@@ -180,7 +226,12 @@ async function smokeSwiftRuntime(options) {
     const hashPath = join(cacheDir, "source.hash");
     await waitForFiles([helperPath, hashPath], CACHE_WAIT_MS);
     await requireCachePermissions(cacheDir, helperPath);
-    await requireSourceHash(options.appPath, hashPath);
+    const packaged = packagedHelperPaths(options.appPath, options.arch);
+    await requireSourceHash(packaged.sources, hashPath);
+    // This machine has a compiler, so a helper that works proves nothing about the packaged one.
+    if (!(await readFile(helperPath)).equals(await readFile(packaged.helper))) {
+      throw new ReleaseVerificationError("The app did not install its packaged Swift helper");
+    }
     const result = await options.run(helperPath, [], {
       env: { ...process.env, TMPDIR: isolatedTmp },
       timeoutMs: 15_000,
@@ -257,20 +308,9 @@ async function requireCachePermissions(cacheDir, helperPath) {
   }
 }
 
-/**
- * Digest both unpacked Swift sources in the same order/separator as runtime
- * `readSwiftSource` (identity + "\\n" + events) so `source.hash` matches.
- */
-async function requireSourceHash(appPath, hashPath) {
-  const identityPath = join(appPath, ...APP_IDENTITY_SOURCE_PATH);
-  const eventPath = join(appPath, ...APP_EVENT_SOURCE_PATH);
-  const [identitySource, eventSource] = await Promise.all([
-    readFile(identityPath),
-    readFile(eventPath),
-  ]);
-  const expected = createHash("sha256")
-    .update(Buffer.concat([identitySource, Buffer.from("\n"), eventSource]))
-    .digest("hex");
+/** `sources` is the folder with the unpacked Swift sources of the same app. */
+async function requireSourceHash(sources, hashPath) {
+  const expected = hashSwiftSources(await readSwiftSources(sources));
   const actual = (await readFile(hashPath, "utf8")).trim();
   if (actual !== expected) {
     throw new ReleaseVerificationError(
