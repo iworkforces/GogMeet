@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { defaultCalendarUiState } from "../../src/domain/entities/calendar-ui-state.js";
 import { DEFAULT_SETTINGS } from "../../src/domain/entities/settings.js";
+import type { AppSettings } from "../../src/domain/entities/settings.js";
 import type { Api } from "../../src/preload/index.js";
 import { IPC_CHANNELS } from "../../src/shared/ipc-channels.js";
 
@@ -65,9 +66,9 @@ const loopback = await vi.hoisted(async () => {
       },
       Notification: vi.fn(),
       safeStorage: {
-        isEncryptionAvailable: () => false,
-        encryptString: vi.fn(),
-        decryptString: vi.fn(),
+        isAsyncEncryptionAvailable: async () => false,
+        encryptStringAsync: vi.fn(),
+        decryptStringAsync: vi.fn(),
       },
       shell: { openExternal: vi.fn(async () => undefined) },
     },
@@ -107,7 +108,8 @@ afterEach(async () => {
 });
 
 describe("settings persistence vertical path", () => {
-  it("rejects real storage failures, restores the committed toggle, and recovers without reloading", async () => {
+  /** The real settings page, preload, handlers and JSON store around scheduler spies. */
+  async function openSettings(initial: AppSettings) {
     vi.useFakeTimers();
     vi.resetModules();
     originalApiDescriptor = Object.getOwnPropertyDescriptor(window, "api");
@@ -141,7 +143,7 @@ describe("settings persistence vertical path", () => {
       import("../helpers/app-graph.js"),
     ]);
     const store = createJsonSettingsStore();
-    await store.save({ ...DEFAULT_SETTINGS });
+    await store.save(initial);
     const restart = vi.fn();
     const forcePoll = vi.fn(async () => null);
     const graph = testAppGraph({
@@ -161,9 +163,6 @@ describe("settings persistence vertical path", () => {
     );
     registerCalendarHandlers(graph);
     await import("../../src/preload/index.js");
-    const api = window.As<Window & { readonly api: Api }>().api;
-    const pushedSettings = vi.fn();
-    const unsubscribe = api.settings.onChanged(pushedSettings);
     await import("../../src/renderer/settings/index.js");
     const domContentLoaded = documentListeners.find(
       ({ type }) => type === "DOMContentLoaded",
@@ -174,6 +173,16 @@ describe("settings persistence vertical path", () => {
     if (typeof domContentLoaded === "function") domContentLoaded.call(document, event);
     else domContentLoaded.handleEvent(event);
     await initialized.promise;
+    const { api } = window.As<Window & { readonly api: Api }>();
+    return { api, graph, send, restart, forcePoll, settingsPath };
+  }
+
+  it("rejects real storage failures, restores the committed toggle, and recovers without reloading", async () => {
+    const { api, graph, send, restart, forcePoll, settingsPath } = await openSettings({
+      ...DEFAULT_SETTINGS,
+    });
+    const pushedSettings = vi.fn();
+    const unsubscribe = api.settings.onChanged(pushedSettings);
 
     await rm(settingsPath);
     await mkdir(settingsPath);
@@ -224,5 +233,40 @@ describe("settings persistence vertical path", () => {
     expect(document.getElementById("launch-save-indicator")?.textContent).toBe("");
     expect(vi.getTimerCount()).toBe(0);
     unsubscribe();
+  });
+
+  it("restarts the scheduler once for a typed time and not at all for an unchanged one", async () => {
+    const initial = { ...DEFAULT_SETTINGS, quietHoursEnabled: true };
+    const { graph, send, restart, forcePoll, settingsPath } = await openSettings(initial);
+    const input = document.getElementById("quiet-hours-start");
+    if (!(input instanceof HTMLInputElement)) throw new Error("Missing quiet hours start");
+    // Chromium reports a full value as a change after every digit, before the key is released.
+    const type = (values: readonly string[]) => {
+      input.focus();
+      for (const value of values) {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "0" }));
+        input.value = value;
+        input.dispatchEvent(new Event("input"));
+        input.dispatchEvent(new Event("change"));
+        input.dispatchEvent(new KeyboardEvent("keyup", { key: "0" }));
+      }
+      input.blur();
+    };
+
+    // When a time that ends where it started is typed first, then a new one.
+    type(["02:00", initial.quietHoursStart]);
+    type(["02:00", "23:00", "23:03", "23:30"]);
+    await vi.waitFor(() =>
+      expect(document.getElementById("quiet-start-save-indicator")?.textContent).toBe("Saved"),
+    );
+
+    // Then only the new time reached the store and the scheduler, once.
+    const committed = { ...initial, quietHoursStart: "23:30" };
+    expect(graph.settings.get()).toEqual(committed);
+    expect(JSON.parse(await readFile(settingsPath, "utf8"))).toEqual(committed);
+    expect(send).toHaveBeenCalledExactlyOnceWith(IPC_CHANNELS.SETTINGS_CHANGED, committed);
+    expect(restart).toHaveBeenCalledOnce();
+    expect(forcePoll).not.toHaveBeenCalled();
+    expect(document.getElementById("quiet-hours-start")).toBe(input);
   });
 });
