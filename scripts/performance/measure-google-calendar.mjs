@@ -4,15 +4,23 @@
  * Does not write production cache or tokens.
  * Live paired shadows require GOGMEET_GOOGLE_BENCH_TOKEN (never logged).
  *
- * Usage: bun run perf:google
+ * Usage: bun run perf:google -- --output-dir <dir>
  * Docs: docs/performance/measurement-lab.md
  */
-import { join } from "node:path";
+import { isMainScript } from "../entrypoint.mjs";
 import {
-  shadowListSelectedCalendarsAndEvents,
+  CALENDAR_LIST_FIELDS,
   compareShadowSnapshots,
+  EVENT_FIELDS,
+  shadowListSelectedCalendarsAndEvents,
 } from "./helpers/google-shadow.mjs";
-import { percentile, coefficientOfVariation, writeReceiptJson } from "./helpers/stats.mjs";
+import {
+  percentile,
+  coefficientOfVariation,
+  resolveOutputDir,
+  summarizeDurations,
+  writeReceiptJson,
+} from "./helpers/stats.mjs";
 
 /** Fields consumed by production mapGoogleEvent + listSelectedCalendarIds. */
 export const MAPPING_FIELDS = Object.freeze([
@@ -30,6 +38,7 @@ export const MAPPING_FIELDS = Object.freeze([
   "attendees.self",
   "attendees.responseStatus",
   "nextPageToken",
+  "nextSyncToken",
   "items",
   "selected",
   "primary",
@@ -138,55 +147,140 @@ export function redactTrace(row, options = {}) {
   return row;
 }
 
-async function runLivePairedShadows(accessToken) {
-  const warmups = 3;
-  const pairs = 10;
-  const latencies = [];
-  const bytes = [];
-  let lastMismatch = null;
-  let lastSnap = null;
+const WARMUPS = 3;
+const PAIRS = 10;
+/** With fewer comparisons than this the run has measured too little to say anything. */
+export const MIN_VALID_PAIRS = 8;
 
-  for (let i = 0; i < warmups; i++) {
-    await shadowListSelectedCalendarsAndEvents(accessToken);
-  }
+const RETAINED_CRITERIA = Object.freeze({
+  medianBytesImproveAtLeastPct: 15,
+  p95LatencyRegressAtMostPct: 5,
+  p95LatencyRegressAtMostMs: 25,
+  maxCoefficientOfVariation: 0.1,
+});
 
-  for (let i = 0; i < pairs; i++) {
-    const a = await shadowListSelectedCalendarsAndEvents(accessToken);
-    const b = await shadowListSelectedCalendarsAndEvents(accessToken);
-    latencies.push(a.durationMs, b.durationMs);
-    bytes.push(a.transferredBytes, b.transferredBytes);
-    const mismatch = compareShadowSnapshots(a, b) ?? compareShadow(a, b);
-    if (mismatch) lastMismatch = mismatch;
-    lastSnap = a;
-  }
+/** The two sides of a pair: whole resources, and only what the app asks for. */
+const WITHOUT_FIELDS = {};
+const WITH_FIELDS = { fields: { calendarList: CALENDAR_LIST_FIELDS, events: EVENT_FIELDS } };
 
-  const sortedLat = [...latencies].sort((a, b) => a - b);
-  const sortedBytes = [...bytes].sort((a, b) => a - b);
+/** Median size and latency of one complete poll: the calendar list and all event pages. */
+function summarizeSide(snapshots) {
+  const latency = summarizeDurations(snapshots.map((snapshot) => snapshot.durationMs));
+  const bytes = summarizeDurations(snapshots.map((snapshot) => snapshot.decodedBytes));
   return {
-    pairs,
-    warmups,
-    mismatch: lastMismatch,
-    p50LatencyMs: percentile(sortedLat, 50),
-    p95LatencyMs: percentile(sortedLat, 95),
-    medianBytes: percentile(sortedBytes, 50),
-    coefficientOfVariation: coefficientOfVariation(latencies),
-    last: lastSnap
-      ? {
-          calendarCount: lastSnap.calendarCount,
-          pageCount: lastSnap.pageCount,
-          eventCount: lastSnap.rawEventCount,
-          errorClass: lastSnap.errorClass,
-          transferredBytes: lastSnap.transferredBytes,
-        }
-      : null,
+    medianDecodedBytes: bytes.p50,
+    p50LatencyMs: latency.p50,
+    p95LatencyMs: latency.p95,
+    coefficientOfVariation: latency.coefficientOfVariation,
   };
+}
+
+/**
+ * Fetch the calendar twice per pair, once without and once with the app's `fields` selector.
+ * A pair counts only if both attempts read every page.
+ * An authentication failure ends the run, because no later attempt can succeed.
+ */
+export async function runPairedShadows(accessToken, list = shadowListSelectedCalendarsAndEvents) {
+  const failedAttempts = {};
+  const validPairs = [];
+  let mismatch = null;
+
+  const attempt = async (side) => {
+    const snapshot = await list(accessToken, side);
+    const { errorClass } = snapshot;
+    if (errorClass !== null) failedAttempts[errorClass] = (failedAttempts[errorClass] ?? 0) + 1;
+    return snapshot;
+  };
+
+  for (let i = 0; i < WARMUPS && !failedAttempts.auth; i++) await attempt(WITH_FIELDS);
+  for (let i = 0; i < PAIRS && !failedAttempts.auth; i++) {
+    // The second request may find Google's caches warm, so the sides take turns at going first.
+    const swapped = i % 2 === 1;
+    const first = await attempt(swapped ? WITH_FIELDS : WITHOUT_FIELDS);
+    if (failedAttempts.auth) break;
+    const second = await attempt(swapped ? WITHOUT_FIELDS : WITH_FIELDS);
+    if (first.errorClass !== null || second.errorClass !== null) continue;
+    const [a, b] = swapped ? [second, first] : [first, second];
+    validPairs.push([a, b]);
+    mismatch = compareShadowSnapshots(a, b) ?? compareShadow(a, b) ?? mismatch;
+  }
+
+  const counts = {
+    pairs: PAIRS,
+    warmups: WARMUPS,
+    validPairs: validPairs.length,
+    minValidPairs: MIN_VALID_PAIRS,
+    failedAttempts,
+    mismatch,
+  };
+  if (failedAttempts.auth || validPairs.length < MIN_VALID_PAIRS) return counts;
+
+  const withoutFields = summarizeSide(validPairs.map(([a]) => a));
+  const withFields = summarizeSide(validPairs.map(([, b]) => b));
+  const [, last] = validPairs[validPairs.length - 1];
+  return {
+    ...counts,
+    withoutFields,
+    withFields,
+    medianBytesImprovePct: improvementPct(
+      withoutFields.medianDecodedBytes,
+      withFields.medianDecodedBytes,
+    ),
+    last: {
+      calendarCount: last.calendarCount,
+      pageCount: last.pageCount,
+      eventCount: last.rawEventCount,
+    },
+  };
+}
+
+function improvementPct(before, after) {
+  return ((before - after) / before) * 100;
+}
+
+/** What the paired run allows us to say, and how the script exits. */
+export function concludeLive(live) {
+  if (live.failedAttempts.auth) {
+    return { status: "blocked", reason: "bench-credential-auth-failed", exitCode: 0 };
+  }
+  if (live.validPairs < live.minValidPairs) {
+    return { status: "blocked", reason: "too-few-valid-pairs", exitCode: 0 };
+  }
+  if (live.mismatch) {
+    return {
+      status: "rejected",
+      reason: `paired-shadow-mismatch:${live.mismatch}`,
+      exitCode: 1,
+    };
+  }
+  const reason = missedCriterion(live);
+  return reason === null
+    ? { status: "retained", reason: "thresholds-met", exitCode: 0 }
+    : { status: "rejected", reason, exitCode: 0 };
+}
+
+/** The first of the `RETAINED_CRITERIA` that the selector misses, or null. */
+function missedCriterion({ withoutFields, withFields, medianBytesImprovePct }) {
+  const tooVaried = [withoutFields, withFields].some(
+    ({ coefficientOfVariation: cv }) =>
+      cv !== null && cv >= RETAINED_CRITERIA.maxCoefficientOfVariation,
+  );
+  if (tooVaried) return "variance-invalid";
+  if (medianBytesImprovePct < RETAINED_CRITERIA.medianBytesImproveAtLeastPct) {
+    return "bytes-improvement";
+  }
+  const [before, after] = [withoutFields.p95LatencyMs, withFields.p95LatencyMs];
+  const slower =
+    after - before > RETAINED_CRITERIA.p95LatencyRegressAtMostMs ||
+    -improvementPct(before, after) > RETAINED_CRITERIA.p95LatencyRegressAtMostPct;
+  return slower ? "p95-latency-regression" : null;
 }
 
 async function main() {
   const token = process.env["GOGMEET_GOOGLE_BENCH_TOKEN"];
-  const evidenceDir = join(
-    process.cwd(),
-    ".omo/evidence/gogmeet-performance/task-10-google-measurement",
+  const evidenceDir = resolveOutputDir(
+    process.argv.slice(2),
+    "gogmeet-performance/task-10-google-measurement",
   );
 
   const pages = synthesizePagedResponse(3, 5);
@@ -194,63 +288,25 @@ async function main() {
   const syntheticBytes = pages.map((p) => p.byteLength);
   const syntheticLatencies = pages.map((_, i) => 12 + i * 3);
 
-  let status = "blocked";
-  let reason = "missing-bench-credential-env";
+  let conclusion = { status: "blocked", reason: "missing-bench-credential-env", exitCode: 0 };
   let live = null;
 
   if (token && token.length > 0) {
-    try {
-      live = await runLivePairedShadows(token);
-      if (live.mismatch) {
-        status = "rejected";
-        reason = `paired-shadow-mismatch:${live.mismatch}`;
-        process.stderr.write(`[perf:google] paired shadow mismatch: ${live.mismatch}\n`);
-        // Nonzero for equivalence failure per plan
-        const receipt = buildReceipt({
-          status,
-          reason,
-          flat,
-          syntheticBytes,
-          syntheticLatencies,
-          live,
-        });
-        writeReceiptJson(evidenceDir, receipt);
-        process.exit(1);
-      }
-      const coef = live.coefficientOfVariation;
-      // Live baseline has no alternate field-set candidate yet → cannot claim retained improvement.
-      // Equivalence-only success is rejected for product optimization (measurement complete).
-      if (coef !== null && coef >= 0.1) {
-        status = "rejected";
-        reason = "variance-invalid";
-      } else if (live.last?.errorClass === "auth") {
-        status = "blocked";
-        reason = "bench-credential-auth-failed";
-      } else {
-        status = "rejected";
-        reason = "equivalence-ok-no-candidate-optimization";
-      }
-    } catch (err) {
-      status = "blocked";
-      reason = "live-shadow-transport-failed";
-      live = {
-        errorClass: err instanceof Error ? err.name : "unknown",
-        // never include err.message if it might embed URLs with tokens
-      };
-      process.stderr.write("[perf:google] live shadow failed (details redacted)\n");
-    }
+    live = await runPairedShadows(token);
+    conclusion = concludeLive(live);
+    if (conclusion.exitCode !== 0) process.stderr.write(`[perf:google] ${conclusion.reason}\n`);
   }
 
   const receipt = buildReceipt({
-    status,
-    reason,
+    status: conclusion.status,
+    reason: conclusion.reason,
     flat,
     syntheticBytes,
     syntheticLatencies,
     live,
   });
   writeReceiptJson(evidenceDir, receipt);
-  process.exit(0);
+  process.exit(conclusion.exitCode);
 }
 
 function buildReceipt({ status, reason, flat, syntheticBytes, syntheticLatencies, live }) {
@@ -274,24 +330,14 @@ function buildReceipt({ status, reason, flat, syntheticBytes, syntheticLatencies
         coefficientOfVariation: coefficientOfVariation(syntheticLatencies),
       },
       live,
-      retainedCriteria: {
-        medianBytesImproveAtLeastPct: 15,
-        p95LatencyRegressAtMostPct: 5,
-        p95LatencyRegressAtMostMs: 25,
-        maxCoefficientOfVariation: 0.1,
-      },
+      retainedCriteria: RETAINED_CRITERIA,
       productChange: "none",
     },
     { allowFieldPaths: true },
   );
 }
 
-const isMain =
-  process.argv[1] &&
-  (process.argv[1].endsWith("measure-google-calendar.mjs") ||
-    process.argv[1].includes("measure-google-calendar"));
-
-if (isMain) {
+if (isMainScript(import.meta.url)) {
   main().catch(() => {
     process.stderr.write("[perf:google] fatal (redacted)\n");
     process.exit(1);
