@@ -3,9 +3,15 @@ import {
   SECURE_WEB_PREFERENCES,
   getPreloadPath,
   loadWindowContent,
+  onPageLost,
 } from "../utils/browser-window.js";
-import { bindWindowsThemeBackground, platformWindowChrome } from "../utils/window-chrome.js";
+import {
+  bindWindowsThemeBackground,
+  platformWindowChrome,
+  removeDefaultMenu,
+} from "../utils/window-chrome.js";
 import { acquireDockVisibility, releaseDockVisibility } from "./dock-visibility.js";
+import { isUpdateInstalling } from "./update-install.js";
 
 let settingsWindow: BrowserWindow | null = null;
 /** Unbind Windows theme listener for the cached window (if any). */
@@ -72,9 +78,14 @@ export function createSettingsWindow(): BrowserWindow {
     },
   });
 
+  removeDefaultMenu(win);
   unbindSettingsTheme?.();
   unbindSettingsTheme = bindWindowsThemeBackground(win, "settings");
 
+  // The next open builds a new window instead of showing a blank one.
+  onPageLost(win, "settings", () => {
+    if (settingsWindow === win) destroySettingsWindow();
+  });
   loadWindowContent(win, "settings");
 
   win.once("ready-to-show", () => {
@@ -85,7 +96,7 @@ export function createSettingsWindow(): BrowserWindow {
   // Hide-cache: keep webContents + renderer state; real destroy only on quit/tests.
   // destroy() does not emit "close" — __forceDestroy is for close()-based teardown.
   win.on("close", (event) => {
-    if (win.__forceDestroy) return;
+    if (win.__forceDestroy || isUpdateInstalling()) return;
     event.preventDefault();
     if (!win.isDestroyed()) {
       win.hide();

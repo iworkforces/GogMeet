@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { captureLog } from "../helpers/main-log.js";
 
 // Bare "/app" does not round-trip through fileURLToPath on Windows.
 const { MOCK_APP_PATH } = vi.hoisted(() => ({
@@ -31,6 +32,7 @@ vi.mock("electron", () => ({
     this.isDestroyed = () => false;
     this.isVisible = vi.fn().mockReturnValue(true);
     this.setBackgroundColor = vi.fn();
+    this.removeMenu = vi.fn();
     this.webContents = {
       send: vi.fn(),
       on: vi.fn(),
@@ -108,6 +110,8 @@ describe("settings-window", () => {
       createSettingsWindow();
 
       const options = vi.mocked(BrowserWindow).mock.calls[0][0];
+      const { removeMenu } = vi.mocked(BrowserWindow).mock.results[0].value;
+      expect(removeMenu).toHaveBeenCalledTimes(process.platform === "darwin" ? 0 : 1);
       // platformWindowChrome("settings"): hiddenInset vibrancy on Darwin;
       // opaque backgroundColor only on Windows.
       if (process.platform === "darwin") {
@@ -278,6 +282,31 @@ describe("settings-window", () => {
       expect(mockWin.hide).not.toHaveBeenCalled();
     });
 
+    it("closes for real only while an update is being installed", async () => {
+      const { createSettingsWindow } = await getModule();
+      const { setUpdateInstalling } = await import("../../src/main/windows/update-install.js");
+      const { BrowserWindow } = await getElectron();
+      createSettingsWindow();
+      const mockWin = vi.mocked(BrowserWindow).mock.results[0]?.value as {
+        on: ReturnType<typeof vi.fn>;
+        hide: ReturnType<typeof vi.fn>;
+      };
+      const closeHandler = mockWin.on.mock.calls.find((c) => c[0] === "close")?.[1] as (e: {
+        preventDefault: () => void;
+      }) => void;
+
+      setUpdateInstalling(true);
+      const event = { preventDefault: vi.fn() };
+      closeHandler(event);
+      expect(event.preventDefault).not.toHaveBeenCalled();
+      expect(mockWin.hide).not.toHaveBeenCalled();
+
+      setUpdateInstalling(false);
+      closeHandler(event);
+      expect(event.preventDefault).toHaveBeenCalledOnce();
+      expect(mockWin.hide).toHaveBeenCalledOnce();
+    });
+
     it("exposes getSettingsWindow and clears it on closed", async () => {
       const { createSettingsWindow, getSettingsWindow, destroySettingsWindow } = await getModule();
       const { BrowserWindow } = await getElectron();
@@ -316,6 +345,71 @@ describe("settings-window", () => {
       // Module still holds settingsWindow with isDestroyed true → create new
       createSettingsWindow();
       expect(BrowserWindow).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("broken page", () => {
+    type PageWindow = {
+      destroy: ReturnType<typeof vi.fn>;
+      on: ReturnType<typeof vi.fn>;
+      isDestroyed: () => boolean;
+      webContents: { on: ReturnType<typeof vi.fn> };
+    };
+
+    function listener(on: ReturnType<typeof vi.fn>, name: string): (...args: unknown[]) => void {
+      const call = on.mock.calls.find(([event]) => event === name);
+      if (!call) throw new Error(`No ${name} handler`);
+      return call[1];
+    }
+
+    it.each([
+      [
+        "crash",
+        "render-process-gone",
+        [{}, { reason: "crashed", exitCode: 5 }],
+        "page-lost part=settings reason=crashed",
+      ],
+      [
+        "failed load",
+        "did-fail-load",
+        [{}, -6, "ERR_FILE_NOT_FOUND", "file:///x.html", true],
+        "page-load-failed part=settings status=-6",
+      ],
+    ])("replaces a hidden window after a %s and keeps the Dock balanced", async (_n, name, args, line) => {
+      const lines = captureLog();
+      const { createSettingsWindow, getSettingsWindow } = await getModule();
+      const { BrowserWindow, app } = await getElectron();
+      createSettingsWindow();
+      const dead = vi.mocked(BrowserWindow).mock.results[0]?.value.As<PageWindow>();
+      listener(dead.on, "close")({ preventDefault: vi.fn() });
+      expect(vi.mocked(app.dock!.hide)).toHaveBeenCalledTimes(1);
+
+      listener(dead.webContents.on, name)(...args);
+      expect(lines).toEqual([`[error] (window) ${line}`]);
+      expect(dead.destroy).toHaveBeenCalledOnce();
+      expect(getSettingsWindow()).toBeNull();
+      expect(BrowserWindow).toHaveBeenCalledTimes(1);
+
+      createSettingsWindow();
+      expect(BrowserWindow).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(app.dock!.show)).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(app.dock!.hide)).toHaveBeenCalledTimes(1);
+
+      // A late event from the dead window leaves its replacement alone.
+      const replacement = vi.mocked(BrowserWindow).mock.results[1]?.value.As<PageWindow>();
+      listener(dead.webContents.on, name)(...args);
+      expect(replacement.destroy).not.toHaveBeenCalled();
+      expect(vi.mocked(app.dock!.hide)).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops its Dock claim when the page dies on screen", async () => {
+      const { createSettingsWindow } = await getModule();
+      const { BrowserWindow, app } = await getElectron();
+      createSettingsWindow();
+      const dead = vi.mocked(BrowserWindow).mock.results[0]?.value.As<PageWindow>();
+      listener(dead.webContents.on, "render-process-gone")({}, { reason: "oom", exitCode: 5 });
+      expect(dead.destroy).toHaveBeenCalledOnce();
+      expect(vi.mocked(app.dock!.hide)).toHaveBeenCalledTimes(1);
     });
   });
 });
