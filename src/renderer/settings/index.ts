@@ -38,6 +38,11 @@ let pendingSave: {
     reject: (err: unknown) => void;
   }>;
 } | null = null;
+/** The partial that `settings.set` is storing right now. */
+let activeSave: Partial<AppSettings> | null = null;
+type TimeSettingKey = "quietHoursStart" | "quietHoursEnd";
+/** A time being typed. Until it is committed nothing is saved and nothing overwrites its input. */
+let timeEdit: { readonly input: HTMLInputElement; readonly commit: () => void } | null = null;
 let isCalendarBusy = false;
 /** An edit owns the UI even if its save finishes before an older refresh resumes. */
 let settingsRevision = 0;
@@ -259,10 +264,17 @@ function lateJoinOptionsHtml(): string {
   ).join("");
 }
 
+/** The time the user last asked for: queued, being stored, or saved. */
+function requestedTime(key: TimeSettingKey): string {
+  return pendingSave?.partial[key] ?? activeSave?.[key] ?? settings[key];
+}
+
 function render(errorMessage?: string): void {
   const app = document.getElementById("app");
   if (!app) return;
 
+  // Chromium blurs a focused input when it is replaced. That must not save half-typed digits.
+  timeEdit = null;
   ensureAppIconAuroraStyles();
 
   const autoOpen = settings.autoOpenEnabled;
@@ -347,7 +359,7 @@ function render(errorMessage?: string): void {
           ${timeRowHtml(
             "quiet-hours-start",
             "Quiet hours start",
-            settings.quietHoursStart,
+            requestedTime("quietHoursStart"),
             "quiet-start-save-indicator",
             {
               disabled: !quietOn,
@@ -356,7 +368,7 @@ function render(errorMessage?: string): void {
           ${timeRowHtml(
             "quiet-hours-end",
             "Quiet hours end",
-            settings.quietHoursEnd,
+            requestedTime("quietHoursEnd"),
             "quiet-end-save-indicator",
             {
               disabled: !quietOn,
@@ -554,22 +566,57 @@ function setupNumberSelectListener(
   });
 }
 
-function setupTimeListener(
-  inputId: string,
-  key: "quietHoursStart" | "quietHoursEnd",
-  indicatorId: string,
-): void {
+function setupTimeListener(inputId: string, key: TimeSettingKey, indicatorId: string): void {
   const input = queryRequiredElement(inputId, HTMLInputElement);
   if (!input) return;
 
-  input.addEventListener("change", () => {
+  const commit = (): void => {
+    timeEdit = null;
     const value = input.value;
     if (!isHHmm(value)) {
-      input.value = settings[key];
-      return;
+      input.value = requestedTime(key);
+    } else if (value !== requestedTime(key)) {
+      void saveSettings({ [key]: value }, indicatorId, false);
     }
-    void saveSettings({ [key]: value }, indicatorId, false);
+  };
+  const commitEdit = (): void => {
+    if (timeEdit?.input === input) commit();
+  };
+
+  // Chromium sends `change` between keydown and keyup after every digit, but only once, on
+  // close, for the picker.
+  let isTyping = false;
+  input.addEventListener("keydown", (event) => {
+    isTyping = true;
+    if (event.key === "Enter") commitEdit();
   });
+  input.addEventListener("keyup", () => {
+    isTyping = false;
+  });
+  input.addEventListener("input", () => {
+    settingsRevision++;
+    timeEdit = { input, commit };
+  });
+  input.addEventListener("change", () => {
+    if (!isTyping) commit();
+  });
+  input.addEventListener("blur", () => {
+    isTyping = false;
+    commitEdit();
+  });
+}
+
+/** Shows a saved time in the existing input, so that focus stays where it is. */
+function syncTimeInput(inputId: string, key: TimeSettingKey): void {
+  const input = queryRequiredElement(inputId, HTMLInputElement);
+  if (!input || timeEdit?.input === input) return;
+  const value = requestedTime(key);
+  if (input.value !== value) input.value = value;
+}
+
+function syncTimeInputs(): void {
+  syncTimeInput("quiet-hours-start", "quietHoursStart");
+  syncTimeInput("quiet-hours-end", "quietHoursEnd");
 }
 
 type ToggleSettingKey = {
@@ -636,9 +683,7 @@ function needsStructureRerender(partial: Partial<AppSettings>): boolean {
     partial.windowAlert !== undefined ||
     partial.quietHoursEnabled !== undefined ||
     partial.alertLeadSeconds !== undefined ||
-    partial.lateJoinGraceMinutes !== undefined ||
-    partial.quietHoursStart !== undefined ||
-    partial.quietHoursEnd !== undefined
+    partial.lateJoinGraceMinutes !== undefined
   );
 }
 
@@ -692,12 +737,16 @@ async function saveSettings(
 
   try {
     for (;;) {
+      activeSave = toSave;
       const updated = await window.api.settings.set(toSave);
+      activeSave = null;
       settings = updated;
 
       if (rerender || needsStructureRerender(toSave)) {
         clearSaveIndicatorTimers();
         render();
+      } else {
+        syncTimeInputs();
       }
 
       showSaveIndicator(indicator, "Saved");
@@ -709,10 +758,11 @@ async function saveSettings(
       indicator = pendingSave.indicatorId;
       waiters = pendingSave.waiters;
       pendingSave = null;
-      rerender = true;
+      rerender = false;
     }
   } catch (err) {
     ok = false;
+    activeSave = null;
     for (const w of waiters) w.reject(err);
     if (pendingSave) {
       for (const w of pendingSave.waiters) w.reject(err);
@@ -761,11 +811,20 @@ async function refreshFromMain(): Promise<void> {
   render();
 }
 
+function differsOnlyInTimes(previous: AppSettings, next: AppSettings): boolean {
+  return (Object.keys(next) as (keyof AppSettings)[]).every(
+    (key) => key === "quietHoursStart" || key === "quietHoursEnd" || previous[key] === next[key],
+  );
+}
+
 function wireLifetimeListeners(): void {
-  // Re-sync when the hide-cached window becomes visible again.
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      // Re-sync when the hide-cached window becomes visible again.
       void refreshFromMain();
+    } else {
+      // Closing the window only hides it, so a time still being typed is committed here.
+      timeEdit?.commit();
     }
   });
 
@@ -773,7 +832,13 @@ function wireLifetimeListeners(): void {
   window.api.settings.onChanged((next) => {
     if (isSaving) return;
     settingsRevision++;
+    const previous = settings;
     settings = next;
+    // The echo of this window's own save can arrive after the reply; it must not take the focus.
+    if (differsOnlyInTimes(previous, next)) {
+      syncTimeInputs();
+      return;
+    }
     clearSaveIndicatorTimers();
     render();
   });

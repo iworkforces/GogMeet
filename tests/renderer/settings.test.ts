@@ -11,7 +11,7 @@ import {
  *
  * The settings module loads settings via window.api.settings.get(),
  * renders a form with dropdown and toggles, and saves on change.
- * Tests verify module loading and the core logic patterns.
+ * Every test loads the real module and drives its rendered controls.
  */
 
 describe("settings/index.ts", () => {
@@ -346,6 +346,295 @@ describe("settings/index.ts", () => {
       expect(start.value).toBe("22:00");
     }
     expect(setSettings).not.toHaveBeenCalled();
+  });
+
+  type TimeFieldId = "quiet-hours-start" | "quiet-hours-end";
+
+  function getTimeInput(id: TimeFieldId): HTMLInputElement {
+    const input = document.getElementById(id);
+    if (!(input instanceof HTMLInputElement)) throw new Error(`Missing time input ${id}`);
+    return input;
+  }
+
+  /**
+   * One key as Chromium reports it: when the key moves the value, `input` and `change` both
+   * fire between keydown and keyup. jsdom sends none of this by itself.
+   */
+  function pressKey(input: HTMLInputElement, key: string, value?: string): void {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key }));
+    if (value !== undefined) {
+      input.value = value;
+      input.dispatchEvent(new Event("input"));
+      input.dispatchEvent(new Event("change"));
+    }
+    input.dispatchEvent(new KeyboardEvent("keyup", { key }));
+  }
+
+  function type2300(input: HTMLInputElement): void {
+    pressKey(input, "2", "02:00");
+    pressKey(input, "3", "23:00");
+    pressKey(input, "0");
+    pressKey(input, "0");
+  }
+
+  function hideWindow(): void {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  const finishEdit = {
+    blur: (input: HTMLInputElement) => input.blur(),
+    Enter: (input: HTMLInputElement) => pressKey(input, "Enter"),
+    "closing the window": hideWindow,
+  } as const;
+  const finishers = Object.keys(finishEdit) as (keyof typeof finishEdit)[];
+
+  async function loadQuietHours(
+    options: Parameters<typeof loadSettingsRenderer>[1] = {},
+  ): Promise<ReturnType<typeof vi.fn<(partial: Partial<AppSettings>) => Promise<AppSettings>>>> {
+    let saved: AppSettings = { ...DEFAULT_SETTINGS, quietHoursEnabled: true };
+    const setSettings = vi.fn(async (partial: Partial<AppSettings>) => {
+      saved = { ...saved, ...partial };
+      return saved;
+    });
+    await loadSettingsRenderer(setSettings, { getSettings: async () => saved, ...options });
+    return setSettings;
+  }
+
+  it("saves a time typed digit by digit once, when Tab leaves the field", async () => {
+    const setSettings = await loadQuietHours();
+    const start = getTimeInput("quiet-hours-start");
+    const end = getTimeInput("quiet-hours-end");
+    start.focus();
+
+    type2300(start);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(setSettings).not.toHaveBeenCalled();
+    expect(getTimeInput("quiet-hours-start")).toBe(start);
+    expect(document.activeElement).toBe(start);
+
+    end.focus();
+    await vi.waitFor(() =>
+      expect(document.getElementById("quiet-start-save-indicator")?.textContent).toBe("Saved"),
+    );
+    expect(setSettings).toHaveBeenCalledExactlyOnceWith({ quietHoursStart: "23:00" });
+    expect(getTimeInput("quiet-hours-start")).toBe(start);
+    expect(document.activeElement).toBe(end);
+    expect([start.value, end.value]).toEqual(["23:00", DEFAULT_SETTINGS.quietHoursEnd]);
+  });
+
+  it.each(finishers)("commits a typed time once on %s and keeps the input", async (finisher) => {
+    const setSettings = await loadQuietHours();
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    type2300(start);
+
+    finishEdit[finisher](start);
+    // Leaving the field afterwards finds nothing new, even while that save is in flight.
+    start.blur();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(setSettings).toHaveBeenCalledExactlyOnceWith({ quietHoursStart: "23:00" });
+    expect(getTimeInput("quiet-hours-start")).toBe(start);
+    expect(start.value).toBe("23:00");
+  });
+
+  it.each(finishers)("reverts a partial time on %s without saving", async (finisher) => {
+    const setSettings = await loadQuietHours();
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    pressKey(start, "Backspace", "");
+    expect(start.value).toBe("");
+
+    finishEdit[finisher](start);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(start.value).toBe(DEFAULT_SETTINGS.quietHoursStart);
+    expect(setSettings).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when the typed time ends where it started", async () => {
+    const setSettings = await loadQuietHours();
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    pressKey(start, "2", "02:00");
+    pressKey(start, "2", DEFAULT_SETTINGS.quietHoursStart);
+    start.blur();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(setSettings).not.toHaveBeenCalled();
+  });
+
+  it("saves a picker choice as soon as the picker reports it", async () => {
+    const setSettings = await loadQuietHours();
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    // The open picker previews every step with `input` and sends one `change` when it closes.
+    for (const preview of ["23:00", "23:30"]) {
+      start.value = preview;
+      start.dispatchEvent(new Event("input"));
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(setSettings).not.toHaveBeenCalled();
+    start.dispatchEvent(new Event("change"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(setSettings).toHaveBeenCalledExactlyOnceWith({ quietHoursStart: "23:30" });
+    expect(document.activeElement).toBe(start);
+  });
+
+  it("shows a time that main stored differently in the same input", async () => {
+    const setSettings = await loadQuietHours();
+    setSettings.mockResolvedValueOnce({
+      ...DEFAULT_SETTINGS,
+      quietHoursEnabled: true,
+      quietHoursStart: "22:45",
+    });
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    type2300(start);
+    pressKey(start, "Enter");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getTimeInput("quiet-hours-start")).toBe(start);
+    expect(document.activeElement).toBe(start);
+    expect(start.value).toBe("22:45");
+  });
+
+  it("keeps the field being typed in when the first save and its echo arrive", async () => {
+    let push: (settings: AppSettings) => void = () => undefined;
+    const setSettings = await loadQuietHours({
+      onChanged: (callback) => {
+        push = callback;
+        return () => undefined;
+      },
+    });
+    const firstSave = Promise.withResolvers<AppSettings>();
+    setSettings.mockReturnValueOnce(firstSave.promise);
+    const afterFirst = { ...DEFAULT_SETTINGS, quietHoursEnabled: true, quietHoursStart: "23:00" };
+    const start = getTimeInput("quiet-hours-start");
+    const end = getTimeInput("quiet-hours-end");
+    start.focus();
+    type2300(start);
+    end.focus();
+    pressKey(end, "8", "08:00");
+
+    firstSave.resolve(afterFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    // Electron can deliver the SETTINGS_CHANGED echo after the reply to the save itself.
+    push(afterFirst);
+
+    expect(getTimeInput("quiet-hours-end")).toBe(end);
+    expect(document.activeElement).toBe(end);
+    expect(end.value).toBe("08:00");
+    expect(document.getElementById("quiet-start-save-indicator")?.textContent).toBe("Saved");
+    end.blur();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(setSettings.mock.calls).toEqual([
+      [{ quietHoursStart: "23:00" }],
+      [{ quietHoursEnd: "08:00" }],
+    ]);
+  });
+
+  it("saves a time queued behind another without rebuilding the page", async () => {
+    const setSettings = await loadQuietHours();
+    const firstSave = Promise.withResolvers<AppSettings>();
+    setSettings.mockReturnValueOnce(firstSave.promise);
+    const start = getTimeInput("quiet-hours-start");
+    const end = getTimeInput("quiet-hours-end");
+    start.focus();
+    type2300(start);
+    end.focus();
+    pressKey(end, "8", "08:00");
+    pressKey(end, "Enter");
+    expect(setSettings).toHaveBeenCalledOnce();
+
+    firstSave.resolve({ ...DEFAULT_SETTINGS, quietHoursEnabled: true, quietHoursStart: "23:00" });
+    await vi.waitFor(() =>
+      expect(document.getElementById("quiet-end-save-indicator")?.textContent).toBe("Saved"),
+    );
+    expect(setSettings).toHaveBeenLastCalledWith({ quietHoursEnd: "08:00" });
+    expect([getTimeInput("quiet-hours-start"), getTimeInput("quiet-hours-end")]).toEqual([
+      start,
+      end,
+    ]);
+    expect(document.activeElement).toBe(end);
+  });
+
+  it("keeps showing a queued time while a structural save rebuilds the page", async () => {
+    const setSettings = await loadQuietHours();
+    const structural = Promise.withResolvers<AppSettings>();
+    const queued = Promise.withResolvers<AppSettings>();
+    setSettings.mockReturnValueOnce(structural.promise).mockReturnValueOnce(queued.promise);
+    const select = getOpenBeforeSelect();
+    select.value = "2";
+    select.dispatchEvent(new Event("change"));
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    type2300(start);
+    start.blur();
+
+    const afterFirst = { ...DEFAULT_SETTINGS, quietHoursEnabled: true, openBeforeMinutes: 2 };
+    structural.resolve(afterFirst);
+    await vi.waitFor(() => expect(setSettings).toHaveBeenCalledTimes(2));
+    const rebuilt = getTimeInput("quiet-hours-start");
+    expect(rebuilt).not.toBe(start);
+    expect(rebuilt.value).toBe("23:00");
+    queued.resolve({ ...afterFirst, quietHoursStart: "23:00" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getTimeInput("quiet-hours-start")).toBe(rebuilt);
+    expect(rebuilt.value).toBe("23:00");
+  });
+
+  it("does not let an older visibility refresh replace a field being typed in", async () => {
+    const stale = Promise.withResolvers<AppSettings>();
+    const saved = { ...DEFAULT_SETTINGS, quietHoursEnabled: true };
+    const setSettings = await loadQuietHours({
+      getSettings: vi
+        .fn<() => Promise<AppSettings>>()
+        .mockResolvedValueOnce(saved)
+        .mockReturnValueOnce(stale.promise),
+    });
+    refreshWhenVisible();
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    pressKey(start, "2", "02:00");
+    stale.resolve(saved);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getTimeInput("quiet-hours-start")).toBe(start);
+    pressKey(start, "3", "23:00");
+    start.blur();
+    expect(setSettings).toHaveBeenCalledExactlyOnceWith({ quietHoursStart: "23:00" });
+  });
+
+  it("drops half-typed digits when the page is rebuilt under them", async () => {
+    let push: (settings: AppSettings) => void = () => undefined;
+    const setSettings = await loadQuietHours({
+      onChanged: (callback) => {
+        push = callback;
+        return () => undefined;
+      },
+    });
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    pressKey(start, "2", "02:00");
+    push({ ...DEFAULT_SETTINGS, quietHoursEnabled: true, launchAtLogin: true });
+    // Chromium blurs a focused input when the page is replaced; jsdom does not.
+    start.dispatchEvent(new Event("blur"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(setSettings).not.toHaveBeenCalled();
+    expect(getTimeInput("quiet-hours-start").value).toBe(DEFAULT_SETTINGS.quietHoursStart);
+  });
+
+  it("returns to the saved time when a typed time cannot be stored", async () => {
+    const setSettings = await loadQuietHours();
+    setSettings.mockRejectedValueOnce(new Error("disk full"));
+    const start = getTimeInput("quiet-hours-start");
+    start.focus();
+    type2300(start);
+    start.blur();
+    await vi.waitFor(() =>
+      expect(document.querySelector(".settings-error")?.textContent).toBe("disk full"),
+    );
+    expect(getTimeInput("quiet-hours-start").value).toBe(DEFAULT_SETTINGS.quietHoursStart);
+    expect(setSettings).toHaveBeenCalledOnce();
   });
 
   it("disables quiet-hours times when quiet hours is off", async () => {
@@ -881,89 +1170,51 @@ describe("settings/index.ts", () => {
       document.body.innerHTML = '<div id="app"></div>';
     }
   });
-});
 
-describe("settings constants", () => {
-  it("OPEN_BEFORE_MINUTES_MIN is 0", async () => {
-    expect((await import("../../src/domain/entities/settings.js")).OPEN_BEFORE_MINUTES_MIN).toBe(0);
-  });
+  it("keeps 'Saved' on screen for 1.5 seconds after the later of two saves", async () => {
+    await loadSettingsRenderer(async (partial) => ({ ...DEFAULT_SETTINGS, ...partial }));
+    const toggle = getLaunchAtLoginToggle();
+    const indicator = document.getElementById("launch-save-indicator");
+    const save = async (checked: boolean): Promise<void> => {
+      toggle.checked = checked;
+      toggle.dispatchEvent(new Event("change"));
+      await vi.advanceTimersByTimeAsync(0);
+    };
 
-  it("OPEN_BEFORE_MINUTES_MAX is 10", async () => {
-    expect((await import("../../src/domain/entities/settings.js")).OPEN_BEFORE_MINUTES_MAX).toBe(
-      10,
-    );
-  });
-
-  it("range produces 5 options", () => {
-    const MIN = 1;
-    const MAX = 5;
-    const count = MAX - MIN + 1;
-    expect(count).toBe(5);
-  });
-});
-
-describe("settings save indicator logic", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("indicator text clears after timeout", () => {
-    document.body.innerHTML =
-      '<span class="save-indicator visible" id="save-indicator">✓ Saved</span>';
-
-    const indicator = document.getElementById("save-indicator");
+    await save(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    await save(false);
+    // 2,499 ms after the first save, but only 1,499 ms after the second.
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(indicator?.textContent).toBe("Saved");
     expect(indicator?.classList.contains("visible")).toBe(true);
 
-    // Simulate the setTimeout behavior
-    setTimeout(() => {
-      indicator?.classList.remove("visible");
-    }, 1500);
-
-    vi.advanceTimersByTime(1600);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(indicator?.textContent).toBe("");
     expect(indicator?.classList.contains("visible")).toBe(false);
   });
 
-  it("multiple saves clear previous timer", () => {
-    document.body.innerHTML =
-      '<span class="save-indicator visible" id="save-indicator">✓ Saved</span>';
+  it.each(["abc", "-1", "11"])(
+    "does not save '%s' as the minutes before a meeting",
+    async (value) => {
+      const setSettings = vi.fn(async (partial: Partial<AppSettings>) => ({
+        ...DEFAULT_SETTINGS,
+        ...partial,
+      }));
+      await loadSettingsRenderer(setSettings);
+      const select = getOpenBeforeSelect();
+      const choose = (minutes: string): void => {
+        select.value = minutes;
+        select.dispatchEvent(new Event("change"));
+      };
 
-    const indicator = document.getElementById("save-indicator");
+      select.add(new Option(value, value));
+      choose(value);
+      expect(select.value).toBe(value);
+      expect(setSettings).not.toHaveBeenCalled();
 
-    // First timer
-    const timer1 = setTimeout(() => {
-      indicator?.classList.remove("visible");
-    }, 1500);
-
-    // Second timer (should clear first)
-    clearTimeout(timer1);
-    const timer2 = setTimeout(() => {
-      indicator?.classList.remove("visible");
-    }, 1500);
-
-    vi.advanceTimersByTime(1000);
-    expect(indicator?.classList.contains("visible")).toBe(true);
-
-    vi.advanceTimersByTime(1000);
-    expect(indicator?.classList.contains("visible")).toBe(false);
-
-    clearTimeout(timer2);
-  });
-});
-
-describe("settings dropdown validation", () => {
-  it("rejects NaN values", () => {
-    const value = parseInt("abc", 10);
-    expect(isNaN(value)).toBe(true);
-  });
-
-  it("open-before range matches domain constants 0–10", async () => {
-    const { OPEN_BEFORE_MINUTES_MIN, OPEN_BEFORE_MINUTES_MAX } =
-      await import("../../src/domain/entities/settings.js");
-    expect(OPEN_BEFORE_MINUTES_MIN).toBe(0);
-    expect(OPEN_BEFORE_MINUTES_MAX).toBe(10);
-  });
+      choose("10");
+      expect(setSettings).toHaveBeenCalledExactlyOnceWith({ openBeforeMinutes: 10 });
+    },
+  );
 });
