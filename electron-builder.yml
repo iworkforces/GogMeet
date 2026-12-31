@@ -16,7 +16,6 @@ files:
   - src/main/googlemeet-events.swift
   - src/main/swift/event-occurrence-identity.swift
   - package.json
-  - assets/**/*
   - '!**/*.map'
   - '!**/node_modules'
 # Unpack Swift file from asar so swiftc can read it (external tools cannot read asar archives)
