@@ -39,9 +39,9 @@ mac:
       arch: x64
     - target: zip
       arch: x64
-  # macOS 11.0+ required by Swift EventKit target
-  # ARM64-only: minimum macOS version aligns with Apple Silicon debut
-  minimumSystemVersion: "11.0.0"
+  # Electron 45 does not start on macOS 12 or older. build/after-pack.cjs puts the
+  # same limit into latest-mac.yml for installs that are already on such a system.
+  minimumSystemVersion: "13.0"
   # No universal build - don't merge ASARs
   mergeASARs: false
   hardenedRuntime: true
