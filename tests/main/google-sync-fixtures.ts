@@ -37,3 +37,12 @@ export function serialized(): <T>(operation: () => Promise<T>) => Promise<T> {
     return current;
   };
 }
+
+/** A reply that never comes: rejects when the request is aborted, as net.fetch does. */
+export function untilAborted(init: RequestInit | undefined): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    const signal = init?.signal;
+    if (signal?.aborted) reject(signal.reason);
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}

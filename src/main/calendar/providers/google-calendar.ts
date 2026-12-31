@@ -19,8 +19,14 @@ import { isObjectRecord } from "../../../domain/entities/type-guards.js";
 import { cleanDescription } from "../../../domain/services/clean-description.js";
 import { extractMeetingUrl } from "../../../domain/services/url-extract.js";
 import { validateMeetUrl } from "../../../domain/services/url-validation.js";
+import type { CalendarRefreshReason } from "../../../domain/entities/calendar-publication.js";
 import type { CalendarProvider } from "../provider.js";
-import { clearGoogleTokens, loadGoogleTokens } from "../auth/google-token-store.js";
+import {
+  clearGoogleTokens,
+  clearGoogleTokensIfCurrent,
+  loadGoogleTokens,
+  type GoogleTokenFileV1,
+} from "../auth/google-token-store.js";
 import {
   clearAllGoogleSyncTokens,
   loadGoogleSyncTokens,
@@ -29,24 +35,43 @@ import {
 import {
   abortGoogleTokenRefreshLifecycle,
   ensureFreshGoogleAccessToken,
+  hasCalendarScope,
   isGoogleOAuthInFlight,
   refreshGoogleAccessToken,
   runGooglePkceLogin,
+  type GoogleTokenFailure,
 } from "../auth/google-oauth.js";
 import { isGoogleOAuthConfigured } from "../auth/google-client-id.js";
 import { clearOfflineCache, loadOfflineCache, saveOfflineCache } from "../offline-cache.js";
 import {
   createPollBudgetSignal,
+  GOOGLE_MAX_BACKOFF_MS,
   GOOGLE_POLL_BUDGET_MS,
-  GoogleHttpError,
   googleHttpRequest,
+  type GoogleHttpErrorClass,
+  isGoogleRateLimit,
+  parseGoogleApiErrorCode,
 } from "../google-http.js";
+import { calendarLog, type LogFields } from "../../utils/log.js";
 
 const MAX_PAGES = 50;
+/** Calendars fetched at the same time. */
+const CALENDAR_CONCURRENCY = 4;
+/** Ceiling of the first pause after throttling; it doubles up to GOOGLE_MAX_BACKOFF_MS. */
+const BACKOFF_BASE_MS = 4 * 60_000;
 
+const API_ROOT = "https://www.googleapis.com/calendar/v3";
+/** Everything `listSelectedCalendarIds` reads. */
+const CALENDAR_LIST_FIELDS = "nextPageToken,items(id,selected,primary)";
+/** Everything `mapGoogleEvent` reads; paging and sync stop working without the two tokens. */
+const EVENT_FIELDS =
+  "nextPageToken,nextSyncToken,items(id,status,summary,start(date,dateTime),end(date,dateTime)," +
+  "hangoutLink,location,description,attendees(self,responseStatus),conferenceData/entryPoints/uri)";
+
+/** A calendar's meetings in one window, and the token that continues from exactly them. */
 type SyncPair = {
   readonly token: string;
-  readonly events: Map<string, MeetingEvent>;
+  readonly events: readonly MeetingEvent[];
   readonly timeMin: string;
   readonly timeMax: string;
   readonly timezone: string;
@@ -54,47 +79,44 @@ type SyncPair = {
 };
 
 const workingPairs = new Map<string, SyncPair>();
-let lifecycleGeneration = 0;
+/** Replaced on disconnect and sign-in, so a poll still running cannot pass its wait on. */
+let backoff = { until: 0, throttledPolls: 0 };
+/** Bumped by every poll and disconnect; only the latest poll may commit or return events. */
 let pollRevision = 0;
 let disconnectBarrier: Promise<void> = Promise.resolve();
 
-/** Internal page-chain outcome: complete vs hit MAX_PAGES with more pages remaining. */
-type TraversalStatus = "complete" | "pagination-limit";
-
 class AuthError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor() {
+    super("Google rejected the access token (401)");
     this.name = "AuthError";
   }
 }
 
 class NetworkError extends Error {
-  constructor(message: string) {
-    super(message);
+  readonly status: number | undefined;
+  constructor(message: string, options: { status?: number; cause?: unknown } = {}) {
+    super(message, { cause: options.cause });
     this.name = "NetworkError";
+    this.status = options.status;
   }
 }
 
-/** Thrown when a bounded Google page chain still has a nextPageToken after MAX_PAGES. */
-class PaginationLimitError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PaginationLimitError";
-  }
-}
-
-class TokenPersistenceError extends Error {
+/** Thrown when a page chain is cut off by MAX_PAGES or by a malformed page. */
+class IncompletePagesError extends Error {
   constructor() {
-    super("Google sync token persistence failed");
-    this.name = "TokenPersistenceError";
+    super("events.list ended before its last page");
+    this.name = "IncompletePagesError";
   }
 }
 
-/** HTTP 429 — distinct from generic NetworkError so incremental paths skip full-window retry. */
+/** Google asked for fewer requests: HTTP 429, or a 403 that names a quota. */
 class RateLimitError extends Error {
-  constructor(message: string = "Google API rate limited (429)") {
-    super(message);
+  readonly errorClass = "rate-limit" satisfies GoogleHttpErrorClass;
+  readonly retryAfterMs: number | undefined;
+  constructor(retryAfterMs?: number) {
+    super("Google Calendar is limiting requests");
     this.name = "RateLimitError";
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -110,115 +132,104 @@ function dayBoundsLocal(): { timeMin: string; timeMax: string; timezone: string 
   };
 }
 
-type PollContext = {
+type Poll = {
+  /** Aborts when the budget runs out as well as when the poll is cancelled. */
   readonly signal: AbortSignal;
+  /** False once a disconnect, a newer poll or the caller has ended this one. */
   readonly isCurrent: () => boolean;
-  readonly account: string;
-  readonly window: ReturnType<typeof dayBoundsLocal>;
+  /** Set by the first throttled reply; the poll sends nothing after it. */
+  throttle: RateLimitError | undefined;
 };
 
-function requireCurrent(context: PollContext): void {
-  if (!context.isCurrent()) throw new NetworkError("Google calendar poll cancelled");
+/** One run over the calendars with one access token. */
+type Pass = {
+  readonly poll: Poll;
+  /** The poll's signal, plus a 401 from any calendar in this pass. */
+  readonly signal: AbortSignal;
+  readonly accessToken: string;
+  readonly userEmail: string | undefined;
+  readonly account: string;
+  readonly window: ReturnType<typeof dayBoundsLocal>;
+  /** What went wrong without ending the pass, for the log. */
+  readonly failedDeltas: Error[];
+  readonly forbidden: Error[];
+};
+
+function requireCurrent(poll: Poll): void {
+  if (!poll.isCurrent()) throw new NetworkError("Google calendar poll cancelled");
 }
 
-async function persistToken(
-  calendarId: string,
-  token: string | null,
-  context: PollContext,
-): Promise<void> {
-  try {
-    const saved = await updateGoogleSyncToken(calendarId, token, context.isCurrent);
-    requireCurrent(context);
-    if (!saved) throw new TokenPersistenceError();
-  } catch {
-    requireCurrent(context);
-    throw new TokenPersistenceError();
-  }
-}
-
-async function googleFetch(
-  url: string,
-  accessToken: string,
-  signal?: AbortSignal,
-): Promise<{ ok: true; json: unknown } | { ok: false; status: number; body: string }> {
-  try {
-    const res = await googleHttpRequest({
-      url,
-      headers: { Authorization: `Bearer ${accessToken}` },
-      ...(signal !== undefined ? { signal } : {}),
-    });
-    if (!res.ok) {
-      // Do not propagate raw bodies upward for logging — keep a short redacted stub.
-      return { ok: false, status: res.status, body: `http ${res.status}` };
-    }
+/**
+ * The only place that talks to the Calendar API. It refuses to send anything once the poll
+ * has ended, run out of time or been throttled, and gives every status its meaning.
+ */
+async function fetchJson(url: URL, { poll, signal, accessToken }: Pass): Promise<unknown> {
+  requireCurrent(poll);
+  if (poll.throttle !== undefined) throw poll.throttle;
+  const res = await googleHttpRequest({
+    url: url.toString(),
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal,
+  }).catch((err: unknown) => {
+    throw new NetworkError(err instanceof Error ? err.message : String(err), { cause: err });
+  });
+  if (res.ok) {
     try {
-      return { ok: true, json: JSON.parse(res.bodyText) as unknown };
-    } catch {
-      return { ok: false, status: res.status, body: "invalid JSON" };
+      return JSON.parse(res.bodyText) as unknown;
+    } catch (cause) {
+      throw new NetworkError("Google Calendar sent invalid JSON", { cause });
     }
-  } catch (err) {
-    if (err instanceof GoogleHttpError) {
-      if (err.errorClass === "auth") {
-        throw new AuthError(err.message);
-      }
-      if (err.errorClass === "rate-limit") {
-        throw new RateLimitError(err.message);
-      }
-      throw new NetworkError(err.message);
-    }
-    throw err;
   }
+  if (isGoogleRateLimit(res.status, parseGoogleApiErrorCode(res.bodyText))) {
+    poll.throttle ??= new RateLimitError(res.retryAfterMs);
+    throw poll.throttle;
+  }
+  if (res.status === 401) throw new AuthError();
+  // Bodies and calendar ids stay out of messages, which end up in logs and the tray.
+  throw new NetworkError(`Google Calendar request failed (${res.status})`, { status: res.status });
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Walk one page chain, sending the same query with every page. An incomplete chain
+ * was cut off by MAX_PAGES or a malformed page, and gives no sync token.
+ */
+async function walkPages(
+  url: URL,
+  pass: Pass,
+  visit: (item: unknown) => void,
+): Promise<{ complete: boolean; syncToken: string | undefined }> {
+  url.searchParams.set("maxResults", "250");
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const json = await fetchJson(url, pass);
+    const body: Record<string, unknown> = isObjectRecord(json) ? json : {};
+    const nextPage = nonEmptyString(body["nextPageToken"]);
+    const syncToken = nonEmptyString(body["nextSyncToken"]);
+    // A `fields` selector may drop an empty list; a token still marks a genuine page.
+    const isEmptyPage = body["items"] === undefined && (nextPage ?? syncToken) !== undefined;
+    const items: unknown = isEmptyPage ? [] : body["items"];
+    if (!Array.isArray(items)) break;
+    for (const item of items) visit(item);
+    if (nextPage === undefined) return { complete: true, syncToken };
+    url.searchParams.set("pageToken", nextPage);
+  }
+  return { complete: false, syncToken: undefined };
 }
 
 async function listSelectedCalendarIds(
-  accessToken: string,
-  signal?: AbortSignal,
-): Promise<{ status: TraversalStatus; calendarIds: string[] }> {
-  const ids: string[] = [];
-  let pageToken: string | undefined;
-  let status: TraversalStatus = "complete";
-
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const url = new URL("https://www.googleapis.com/calendar/v3/users/me/calendarList");
-    url.searchParams.set("maxResults", "250");
-    if (pageToken) url.searchParams.set("pageToken", pageToken);
-
-    const result = await googleFetch(url.toString(), accessToken, signal);
-    if (!result.ok) {
-      if (result.status === 401) throw new AuthError(result.body);
-      if (result.status === 429) throw new RateLimitError(`calendarList rate limited (429)`);
-      throw new NetworkError(`calendarList failed (${result.status})`);
-    }
-    if (!isObjectRecord(result.json) || !Array.isArray(result.json["items"])) {
-      status = "pagination-limit";
-      break;
-    }
-
-    for (const item of result.json["items"]) {
-      if (!isObjectRecord(item)) continue;
-      const id = item["id"];
-      if (typeof id !== "string") continue;
-      if (item["selected"] === true || item["primary"] === true) {
-        ids.push(id);
-      }
-    }
-
-    const next = result.json["nextPageToken"];
-    if (typeof next !== "string" || next.length === 0) {
-      status = "complete";
-      break;
-    }
-    pageToken = next;
-    // Last allowed page still advertises more → incomplete traversal.
-    if (page === MAX_PAGES - 1) {
-      status = "pagination-limit";
-    }
-  }
-
-  if (ids.length === 0) {
-    ids.push("primary");
-  }
-  return { status, calendarIds: [...new Set(ids)] };
+  pass: Pass,
+): Promise<{ complete: boolean; calendarIds: string[] }> {
+  const ids = new Set<string>();
+  const url = new URL(`${API_ROOT}/users/me/calendarList`);
+  url.searchParams.set("fields", CALENDAR_LIST_FIELDS);
+  const { complete } = await walkPages(url, pass, (item) => {
+    if (!isObjectRecord(item) || typeof item["id"] !== "string") return;
+    if (item["selected"] === true || item["primary"] === true) ids.add(item["id"]);
+  });
+  return { complete, calendarIds: ids.size > 0 ? [...ids] : ["primary"] };
 }
 
 function parseGoogleEventDate(value: string, allDay: boolean): string | null {
@@ -324,159 +335,53 @@ function mapGoogleEvent(
   };
 }
 
-class GoneError extends Error {
-  constructor() {
-    super("sync token expired");
-    this.name = "GoneError";
-  }
+/** Seeds and deltas must send the same query, apart from the parameters given here. */
+function eventsUrl(calendarId: string, params: Record<string, string>): URL {
+  const url = new URL(`${API_ROOT}/calendars/${encodeURIComponent(calendarId)}/events`);
+  url.searchParams.set("singleEvents", "true");
+  url.searchParams.set("fields", EVENT_FIELDS);
+  for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
+  return url;
 }
 
-async function fetchEventsFullWindow(
-  accessToken: string,
-  calendarId: string,
-  calendarName: string,
-  userEmail: string | undefined,
-  window: ReturnType<typeof dayBoundsLocal> | undefined,
-  signal?: AbortSignal,
-): Promise<
-  | { status: "complete"; events: MeetingEvent[]; nextSyncToken: string | undefined }
-  | { status: "pagination-limit" }
-  | { status: "malformed" }
-> {
+type SyncedEvents = {
+  readonly events: MeetingEvent[];
+  /** Absent when Google gave none; the next poll then has to seed again. */
+  readonly syncToken: string | undefined;
+};
+
+/** Fetch the polled days from scratch. `orderBy` would cost the sync token. */
+async function fetchWindow(calendarId: string, pass: Pass): Promise<SyncedEvents> {
+  const { timeMin, timeMax } = pass.window;
   const events: MeetingEvent[] = [];
-  let pageToken: string | undefined;
-  let nextSyncToken: string | undefined;
-
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const url = new URL(
-      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
-    );
-    url.searchParams.set("singleEvents", "true");
-    if (window !== undefined) {
-      url.searchParams.set("orderBy", "startTime");
-      url.searchParams.set("timeMin", window.timeMin);
-      url.searchParams.set("timeMax", window.timeMax);
-    }
-    url.searchParams.set("conferenceDataVersion", "1");
-    url.searchParams.set("maxResults", "250");
-    if (pageToken) url.searchParams.set("pageToken", pageToken);
-
-    const result = await googleFetch(url.toString(), accessToken, signal);
-    if (!result.ok) {
-      if (result.status === 401) throw new AuthError(result.body);
-      if (result.status === 429) throw new RateLimitError(`events.list rate limited (429)`);
-      if (result.status === 403 || result.status === 404) {
-        console.warn(`[calendar:google] Skipping calendar ${calendarId}: HTTP ${result.status}`);
-        return { status: "complete", events: [], nextSyncToken: undefined };
-      }
-      throw new NetworkError(`events.list failed (${result.status})`);
-    }
-
-    if (!isObjectRecord(result.json) || !Array.isArray(result.json["items"])) {
-      return { status: "malformed" };
-    }
-
-    for (const item of result.json["items"]) {
-      const mapped = mapGoogleEvent(item, calendarId, calendarName, userEmail);
-      if (mapped) events.push(mapped);
-    }
-
-    const next = result.json["nextPageToken"];
-    if (typeof next === "string" && next.length > 0) {
-      pageToken = next;
-      if (page === MAX_PAGES - 1) {
-        // Discard incomplete batch — do not authorize events or nextSyncToken.
-        return { status: "pagination-limit" };
-      }
-      continue;
-    }
-    const sync = result.json["nextSyncToken"];
-    if (typeof sync === "string" && sync.length > 0) nextSyncToken = sync;
-    return { status: "complete", events, nextSyncToken };
-  }
-
-  return { status: "pagination-limit" };
+  const { complete, syncToken } = await walkPages(
+    eventsUrl(calendarId, { timeMin, timeMax }),
+    pass,
+    (item) => {
+      const event = mapGoogleEvent(item, calendarId, calendarId, pass.userEmail);
+      if (event) events.push(event);
+    },
+  );
+  if (!complete) throw new IncompletePagesError();
+  return { events: filterEventsInWindow(events, timeMin, timeMax), syncToken };
 }
 
-/**
- * Incremental events.list using a stored nextSyncToken.
- * Throws GoneError on HTTP 410 so callers wipe the token and full-sync.
- */
-async function fetchEventsIncremental(
-  accessToken: string,
-  calendarId: string,
-  calendarName: string,
-  userEmail: string | undefined,
-  syncToken: string,
-  signal?: AbortSignal,
-): Promise<
-  | {
-      status: "complete";
-      upserts: MeetingEvent[];
-      deletedIds: string[];
-      nextSyncToken: string | undefined;
-    }
-  | { status: "pagination-limit" }
-> {
-  const upserts: MeetingEvent[] = [];
-  const deletedIds: string[] = [];
-  let pageToken: string | undefined;
-  let nextSyncToken: string | undefined;
-
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const url = new URL(
-      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
-    );
-    url.searchParams.set("singleEvents", "true");
-    url.searchParams.set("conferenceDataVersion", "1");
-    url.searchParams.set("maxResults", "250");
-    url.searchParams.set("syncToken", syncToken);
-    if (pageToken) url.searchParams.set("pageToken", pageToken);
-
-    const result = await googleFetch(url.toString(), accessToken, signal);
-    if (!result.ok) {
-      if (result.status === 410) throw new GoneError();
-      if (result.status === 401) throw new AuthError(result.body);
-      if (result.status === 429) {
-        // Preserve sync token + index; callers must not full-window retry this poll.
-        throw new RateLimitError(`events.list incremental rate limited (429)`);
-      }
-      throw new NetworkError(`events.list incremental failed (${result.status})`);
-    }
-    if (!isObjectRecord(result.json) || !Array.isArray(result.json["items"])) {
-      return { status: "pagination-limit" };
-    }
-
-    for (const item of result.json["items"]) {
-      if (!isObjectRecord(item)) continue;
-      const idRaw = item["id"];
-      if (typeof idRaw !== "string") continue;
-      const branded = asEventId(`${calendarId}:${idRaw}`);
-      if (!branded.ok) continue;
-      if (item["status"] === "cancelled") {
-        deletedIds.push(branded.value);
-        continue;
-      }
-      const mapped = mapGoogleEvent(item, calendarId, calendarName, userEmail);
-      if (mapped) upserts.push(mapped);
-      else deletedIds.push(branded.value);
-    }
-
-    const next = result.json["nextPageToken"];
-    if (typeof next === "string" && next.length > 0) {
-      pageToken = next;
-      if (page === MAX_PAGES - 1) {
-        // Discard incomplete upserts/deletes — prior index/token stay authoritative.
-        return { status: "pagination-limit" };
-      }
-      continue;
-    }
-    const sync = result.json["nextSyncToken"];
-    if (typeof sync === "string" && sync.length > 0) nextSyncToken = sync;
-    return { status: "complete", upserts, deletedIds, nextSyncToken };
-  }
-
-  return { status: "pagination-limit" };
+/** Apply the changes since `pair`. They cover the whole calendar, so filter them as well. */
+async function fetchDelta(calendarId: string, pair: SyncPair, pass: Pass): Promise<SyncedEvents> {
+  const events = new Map<string, MeetingEvent>(pair.events.map((event) => [event.id, event]));
+  const { complete, syncToken } = await walkPages(
+    eventsUrl(calendarId, { syncToken: pair.token }),
+    pass,
+    (item) => {
+      if (!isObjectRecord(item) || typeof item["id"] !== "string") return;
+      const event = mapGoogleEvent(item, calendarId, calendarId, pass.userEmail);
+      if (event) events.set(event.id, event);
+      else events.delete(`${calendarId}:${item["id"]}`);
+    },
+  );
+  if (!complete) throw new IncompletePagesError();
+  const { timeMin, timeMax } = pass.window;
+  return { events: filterEventsInWindow([...events.values()], timeMin, timeMax), syncToken };
 }
 
 function filterEventsInWindow(
@@ -508,305 +413,309 @@ function filterEventsInWindow(
   });
 }
 
-async function fetchEventsForCalendar(
-  accessToken: string,
+/**
+ * Replace a calendar's token and index together, or drop both. When the token cannot be stored
+ * neither changes: the events are still good to show, and the next poll repeats this request.
+ */
+async function commitPair(
   calendarId: string,
-  calendarName: string,
-  userEmail: string | undefined,
-  context: PollContext,
-): Promise<MeetingEvent[]> {
-  requireCurrent(context);
-  const stored = (await loadGoogleSyncTokens())[calendarId];
-  requireCurrent(context);
+  next: SyncedEvents | null,
+  { poll, window, account }: Pass,
+): Promise<void> {
+  const token = next?.syncToken ?? null;
+  // A failed write has been logged by the store.
+  const saved = await updateGoogleSyncToken(calendarId, token, poll.isCurrent).catch(() => false);
+  requireCurrent(poll);
+  if (!saved) return;
+  if (next === null || token === null) workingPairs.delete(calendarId);
+  else workingPairs.set(calendarId, { token, events: next.events, ...window, account });
+}
+
+/** The calendar's pair, if it still belongs to this window, account and stored token. */
+function usablePair(
+  calendarId: string,
+  storedToken: string | undefined,
+  { window, account }: Pass,
+): SyncPair | undefined {
   const pair = workingPairs.get(calendarId);
-  const compatible =
-    pair !== undefined &&
-    stored === pair.token &&
-    pair.timeMin === context.window.timeMin &&
-    pair.timeMax === context.window.timeMax &&
-    pair.timezone === context.window.timezone &&
-    pair.account === context.account;
+  return pair !== undefined &&
+    pair.token === storedToken &&
+    pair.timeMin === window.timeMin &&
+    pair.timeMax === window.timeMax &&
+    pair.timezone === window.timezone &&
+    pair.account === account
+    ? pair
+    : undefined;
+}
 
-  if (compatible && pair !== undefined) {
+async function fetchCalendar(
+  calendarId: string,
+  storedToken: string | undefined,
+  pass: Pass,
+): Promise<MeetingEvent[]> {
+  let pair = usablePair(calendarId, storedToken, pass);
+  if (pair !== undefined) {
     try {
-      const inc = await fetchEventsIncremental(
-        accessToken,
-        calendarId,
-        calendarName,
-        userEmail,
-        pair.token,
-        context.signal,
-      );
-      requireCurrent(context);
-      if (inc.status === "pagination-limit") {
-        // Preserve index + stored nextSyncToken; do not apply incomplete upserts/deletes.
-        throw new PaginationLimitError(
-          `events.list incremental pagination limit for ${calendarId}`,
-        );
-      }
-      const nextIndex = new Map(pair.events);
-      for (const id of inc.deletedIds) nextIndex.delete(id);
-      for (const event of inc.upserts) nextIndex.set(event.id, event);
-      if (inc.nextSyncToken === undefined) {
-        workingPairs.delete(calendarId);
-        await persistToken(calendarId, null, context);
-        return filterEventsInWindow(
-          [...nextIndex.values()],
-          context.window.timeMin,
-          context.window.timeMax,
-        );
-      }
-      workingPairs.delete(calendarId);
-      await persistToken(calendarId, inc.nextSyncToken, context);
-      workingPairs.set(calendarId, {
-        token: inc.nextSyncToken,
-        events: nextIndex,
-        ...context.window,
-        account: context.account,
-      });
-      return filterEventsInWindow(
-        [...nextIndex.values()],
-        context.window.timeMin,
-        context.window.timeMax,
-      );
+      const delta = await fetchDelta(calendarId, pair, pass);
+      await commitPair(calendarId, delta, pass);
+      return delta.events;
     } catch (err) {
-      if (err instanceof PaginationLimitError) {
-        throw err;
+      if (!(err instanceof NetworkError) || pass.signal.aborted) throw err;
+      if (err.status === 410) {
+        await commitPair(calendarId, null, pass);
+        pair = undefined;
       }
-      if (err instanceof TokenPersistenceError) throw err;
-      if (err instanceof RateLimitError) {
-        // 429 must not amplify into a same-poll full-window request.
-        throw err;
-      }
-      requireCurrent(context);
-      if (err instanceof GoneError) {
-        workingPairs.delete(calendarId);
-        await persistToken(calendarId, null, context);
-      } else if (err instanceof AuthError) {
-        throw err;
-      } else {
-        // Incremental transport/5xx failure: fall back to full window for this poll.
-        console.warn("[calendar:google] Incremental sync failed — full window fetch");
-      }
+      // The two days below replace it.
+      pass.failedDeltas.push(err);
     }
   }
+  try {
+    const fetched = await fetchWindow(calendarId, pass);
+    // After a failed delta this is for display only: the next poll resumes from the kept pair.
+    if (pair === undefined) await commitPair(calendarId, fetched, pass);
+    return fetched.events;
+  } catch (err) {
+    if (!(err instanceof NetworkError) || (err.status !== 403 && err.status !== 404)) throw err;
+    pass.forbidden.push(err);
+    await commitPair(calendarId, null, pass);
+    return [];
+  }
+}
 
-  workingPairs.delete(calendarId);
-  const full = await fetchEventsFullWindow(
-    accessToken,
-    calendarId,
-    calendarName,
-    userEmail,
-    undefined,
-    context.signal,
-  );
-  requireCurrent(context);
-  if (full.status === "malformed") {
-    throw new PaginationLimitError(`events.list malformed items for ${calendarId}`);
-  }
-  if (full.status === "pagination-limit") {
-    const bounded = await fetchEventsFullWindow(
-      accessToken,
-      calendarId,
-      calendarName,
-      userEmail,
-      context.window,
-      context.signal,
-    );
-    requireCurrent(context);
-    if (bounded.status !== "complete") {
-      throw new PaginationLimitError(`events.list full pagination limit for ${calendarId}`);
-    }
-    await persistToken(calendarId, null, context);
-    return filterEventsInWindow(bounded.events, context.window.timeMin, context.window.timeMax);
-  }
-  await persistToken(calendarId, full.nextSyncToken ?? null, context);
-  if (full.nextSyncToken !== undefined) {
-    workingPairs.set(calendarId, {
-      token: full.nextSyncToken,
-      events: new Map(full.events.map((event) => [event.id, event])),
-      ...context.window,
-      account: context.account,
-    });
-  }
-  return filterEventsInWindow(full.events, context.window.timeMin, context.window.timeMax);
+/** Drop the state of calendars the user no longer shows. Needs a complete calendar list. */
+async function forgetOtherCalendars(
+  calendarIds: readonly string[],
+  storedTokens: Record<string, string>,
+  pass: Pass,
+): Promise<void> {
+  const known = new Set([...workingPairs.keys(), ...Object.keys(storedTokens)]);
+  for (const id of calendarIds) known.delete(id);
+  for (const id of known) await commitPair(id, null, pass);
+}
+
+/**
+ * One line for all calendars, whose ids are addresses. They fail in any order, so the same one
+ * is picked every time.
+ */
+function reportCalendars(
+  task: "calendar-read" | "calendar-access" | "incremental-sync",
+  failures: readonly Error[],
+): void {
+  const [error] = failures.toSorted((a, b) => a.message.localeCompare(b.message));
+  if (error === undefined) calendarLog.working(task);
+  else calendarLog.failing(task, { count: failures.length, error });
 }
 
 async function fetchAllEvents(
-  accessToken: string,
-  userEmail: string | undefined,
-  context: PollContext,
+  tokens: GoogleTokenFileV1,
+  poll: Poll,
 ): Promise<{ events: MeetingEvent[]; completeness: "complete" | "partial" }> {
-  const list = await listSelectedCalendarIds(accessToken, context.signal);
-  requireCurrent(context);
-  const calendarIds = list.calendarIds;
-  const listIncomplete = list.status === "pagination-limit";
-  const merged: MeetingEvent[] = [];
-  let successCount = 0;
-  let failedCount = 0;
-  let lastError: Error | null = null;
+  const unauthorized = new AbortController();
+  const pass: Pass = {
+    poll,
+    signal: AbortSignal.any([poll.signal, unauthorized.signal]),
+    accessToken: tokens.accessToken,
+    userEmail: tokens.email,
+    account: tokens.email ?? tokens.refreshToken ?? tokens.accessToken,
+    window: dayBoundsLocal(),
+    failedDeltas: [],
+    forbidden: [],
+  };
+  const list = await listSelectedCalendarIds(pass);
+  requireCurrent(poll);
+  const storedTokens = await loadGoogleSyncTokens();
+  requireCurrent(poll);
+  if (list.complete) await forgetOtherCalendars(list.calendarIds, storedTokens, pass);
 
-  for (const calendarId of calendarIds) {
-    try {
-      const batch = await fetchEventsForCalendar(
-        accessToken,
-        calendarId,
-        calendarId,
-        userEmail,
-        context,
-      );
-      merged.push(...batch);
-      successCount++;
-    } catch (err) {
-      requireCurrent(context);
-      if (err instanceof AuthError) throw err;
-      failedCount++;
-      lastError = err instanceof Error ? err : new Error(String(err));
-      console.warn(`[calendar:google] Calendar ${calendarId} failed:`, lastError.message);
+  // Results keep the order of the calendar list, whichever calendar answers first.
+  const batches: (MeetingEvent[] | undefined)[] = list.calendarIds.map(() => undefined);
+  const failures: Error[] = [];
+  const queue = list.calendarIds.entries();
+  const work = async (): Promise<void> => {
+    for (const [index, calendarId] of queue) {
+      try {
+        batches[index] = await fetchCalendar(calendarId, storedTokens[calendarId], pass);
+      } catch (err) {
+        failures.push(err instanceof Error ? err : new Error(String(err)));
+        if (err instanceof AuthError) unauthorized.abort();
+      }
     }
-  }
-  requireCurrent(context);
+  };
+  await Promise.all(Array.from({ length: CALENDAR_CONCURRENCY }, work));
+  requireCurrent(poll);
 
-  if (successCount === 0 && lastError) {
-    throw lastError;
+  const authError = failures.find((failure) => failure instanceof AuthError);
+  if (authError !== undefined) throw authError;
+  const finished = batches.filter((batch) => batch !== undefined);
+  if (finished.length === 0) {
+    throw failures.at(-1) ?? new NetworkError("No Google calendar was read");
   }
+  reportCalendars("calendar-read", failures);
+  reportCalendars("calendar-access", pass.forbidden);
+  reportCalendars("incremental-sync", pass.failedDeltas);
+  return {
+    events: finished
+      .flat()
+      .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime()),
+    // Only a whole list with every calendar on it read to the end is complete.
+    completeness:
+      list.complete && finished.length === list.calendarIds.length ? "complete" : "partial",
+  };
+}
 
-  merged.sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
-  // All selected calendars fully traversed and calendar-list complete → complete.
-  // Incomplete calendar-list, or any failed/pagination-limited calendar → partial.
-  const completeness: "complete" | "partial" =
-    !listIncomplete && failedCount === 0 && successCount === calendarIds.length
-      ? "complete"
-      : "partial";
-  return { events: merged, completeness };
+/**
+ * The cached list with its real age, or a network error when there is none.
+ * @param failure what the log says about `reason`
+ */
+async function offlineResult(
+  reason: string,
+  failure: LogFields<Extract<GoogleTokenFailure, { kind: "transient" }>["reason"]>,
+  poll: Poll,
+): Promise<CalendarResult> {
+  const message = poll.signal.aborted ? "Google Calendar timed out" : reason;
+  const cache = await loadOfflineCache();
+  requireCurrent(poll);
+  calendarLog.failing("events", poll.signal.aborted ? { reason: "timeout" } : failure);
+  if (cache !== null) {
+    return calendarOfflineOk(cache.events, cache.observedAt, cache.cachedAt);
+  }
+  return calendarErr(formatAppError({ kind: "calendar-network", message }), "runtime");
+}
+
+/** The tray shows the first 80 characters of an error, so keep these short. */
+async function withoutToken(failure: GoogleTokenFailure, poll: Poll): Promise<CalendarResult> {
+  if (failure.kind !== "transient") calendarLog.failing("events", { reason: failure.kind });
+  const denied = (
+    kind: "calendar-permission-denied" | "calendar-auth",
+    message: string,
+  ): CalendarResult => calendarErr(formatAppError({ kind, message }), "permission-denied");
+  switch (failure.kind) {
+    case "no-tokens":
+      return denied(
+        "calendar-permission-denied",
+        "Connect Google Calendar from the tray or Settings.",
+      );
+    case "missing-scope":
+      return denied("calendar-permission-denied", "Reconnect and tick the calendar permission.");
+    case "invalidated":
+      return denied("calendar-auth", "Google session expired. Please reconnect.");
+    case "unusable":
+      return denied("calendar-auth", "Saved sign-in can't be used. Please reconnect.");
+    case "transient":
+      if (failure.reason === "rate-limit") poll.throttle ??= new RateLimitError();
+      return offlineResult(
+        `Google sign-in could not be renewed (${failure.reason})`,
+        { reason: failure.reason },
+        poll,
+      );
+  }
+}
+
+/** Fetch and publish with one access token; null when Google rejects that token. */
+async function pollCalendars(
+  tokens: GoogleTokenFileV1,
+  poll: Poll,
+): Promise<CalendarResult | null> {
+  try {
+    const { events, completeness } = await fetchAllEvents(tokens, poll);
+    const observedAt = Date.now();
+    // Only complete live snapshots may overwrite the encrypted cache.
+    if (completeness === "complete") await saveOfflineCache(events, observedAt, poll.isCurrent);
+    requireCurrent(poll);
+    return calendarLiveOk(events, completeness, observedAt);
+  } catch (err) {
+    requireCurrent(poll);
+    if (err instanceof AuthError) return null;
+    return offlineResult(err instanceof Error ? err.message : String(err), { error: err }, poll);
+  }
+}
+
+async function runPoll(poll: Poll): Promise<CalendarResult> {
+  const tokens = await ensureFreshGoogleAccessToken("if-needed", poll.signal);
+  requireCurrent(poll);
+  if ("kind" in tokens) return withoutToken(tokens, poll);
+  const result = await pollCalendars(tokens, poll);
+  if (result !== null) return result;
+
+  // API 401: force one real refresh, then one retry.
+  const forced = await refreshGoogleAccessToken("force", poll.signal);
+  requireCurrent(poll);
+  if (forced.kind !== "ok") return withoutToken(forced, poll);
+  const retried = await pollCalendars(forced.tokens, poll);
+  if (retried !== null) return retried;
+  // Google refused exactly these tokens; a sign-in finished meanwhile stays for the next poll.
+  // The store logs a file that it cannot delete.
+  await clearGoogleTokensIfCurrent(forced.tokens, poll.isCurrent).catch(() => false);
+  requireCurrent(poll);
+  return withoutToken({ kind: "invalidated" }, poll);
+}
+
+/** Try every stored file of the account; the error for a leftover is short enough for the tray. */
+async function deleteAccountFiles(): Promise<void> {
+  const [signIn, ...others] = await Promise.allSettled([
+    clearGoogleTokens(),
+    clearAllGoogleSyncTokens(),
+    clearOfflineCache(),
+  ]);
+  if ([signIn, ...others].every((result) => result.status === "fulfilled")) return;
+  throw new Error(
+    signIn.status === "rejected"
+      ? "Disconnected only until restart: the saved sign-in could not be deleted."
+      : "Disconnected, but some saved calendar data could not be deleted.",
+  );
 }
 
 /**
  * Create the Google Calendar provider used on Windows (and non-Darwin auto).
+ * @param random spreads the pauses after throttling; tests pass a fixed value
  */
-export function createGoogleCalendarProvider(): CalendarProvider {
+export function createGoogleCalendarProvider(random: () => number = Math.random): CalendarProvider {
   return {
     id: "google-calendar",
 
-    async getEvents(upstreamSignal: AbortSignal): Promise<CalendarResult> {
+    async getEvents(
+      upstreamSignal: AbortSignal,
+      reason?: CalendarRefreshReason,
+    ): Promise<CalendarResult> {
       // 60 s overall poll budget for list + pages + await of refresh/retry.
       // Composed with upstream coordinator signal; does not cancel shared OAuth.
       const budget = createPollBudgetSignal(GOOGLE_POLL_BUDGET_MS, upstreamSignal);
-      const generation = lifecycleGeneration;
       const revision = ++pollRevision;
-      const isCurrent = (): boolean =>
-        generation === lifecycleGeneration && revision === pollRevision && !budget.signal.aborted;
+      const wait = backoff;
+      const poll: Poll = {
+        signal: budget.signal,
+        isCurrent: () => revision === pollRevision && !upstreamSignal.aborted,
+        throttle: undefined,
+      };
       try {
         await disconnectBarrier;
-        if (!isCurrent()) throw new NetworkError("Google calendar poll cancelled");
-        let tokens = await ensureFreshGoogleAccessToken("if-needed", budget.signal);
-        if (!isCurrent()) throw new NetworkError("Google calendar poll cancelled");
-        if (tokens === null) {
-          return calendarErr(
-            formatAppError({
-              kind: "calendar-permission-denied",
-              message: "Connect Google Calendar from the tray menu or Settings.",
-            }),
-            "permission-denied",
+        requireCurrent(poll);
+        if (reason !== "user" && Date.now() < wait.until) {
+          return await offlineResult(
+            "Waiting because Google limited requests",
+            { reason: "rate-limit" },
+            poll,
           );
         }
-        const window = dayBoundsLocal();
-        const context: PollContext = {
-          signal: budget.signal,
-          isCurrent,
-          window,
-          account: tokens.email ?? tokens.refreshToken ?? tokens.accessToken,
-        };
-
-        try {
-          const { events, completeness } = await fetchAllEvents(
-            tokens.accessToken,
-            tokens.email,
-            context,
+        const result = await runPoll(poll);
+        if (poll.throttle !== undefined) {
+          const ceiling = Math.min(
+            BACKOFF_BASE_MS * 2 ** wait.throttledPolls,
+            GOOGLE_MAX_BACKOFF_MS,
           );
-          requireCurrent(context);
-          const observedAt = Date.now();
-          // Only complete live snapshots may overwrite the encrypted cache.
-          if (completeness === "complete") {
-            await saveOfflineCache(events, observedAt, isCurrent);
-          }
-          requireCurrent(context);
-          return calendarLiveOk(events, completeness, observedAt);
-        } catch (err) {
-          requireCurrent(context);
-          if (err instanceof AuthError) {
-            // API 401: force one real refresh, then one retry.
-            const forced = await refreshGoogleAccessToken("force", budget.signal);
-            requireCurrent(context);
-            if (forced.kind !== "ok") {
-              if (forced.kind === "invalidated" || forced.kind === "no-tokens") {
-                return calendarErr(
-                  formatAppError({
-                    kind: "calendar-auth",
-                    message: "Google session expired. Please reconnect.",
-                  }),
-                  "permission-denied",
-                );
-              }
-              // transient refresh failure — try offline, do not clear
-            } else {
-              tokens = forced.tokens;
-              const retryContext: PollContext = {
-                ...context,
-                account: tokens.email ?? tokens.refreshToken ?? tokens.accessToken,
-              };
-              try {
-                const { events, completeness } = await fetchAllEvents(
-                  tokens.accessToken,
-                  tokens.email,
-                  retryContext,
-                );
-                requireCurrent(retryContext);
-                const observedAt = Date.now();
-                if (completeness === "complete") {
-                  await saveOfflineCache(events, observedAt, isCurrent);
-                }
-                requireCurrent(retryContext);
-                return calendarLiveOk(events, completeness, observedAt);
-              } catch (retryErr) {
-                requireCurrent(retryContext);
-                if (retryErr instanceof AuthError) {
-                  await clearGoogleTokens();
-                  requireCurrent(retryContext);
-                  return calendarErr(
-                    formatAppError({
-                      kind: "calendar-auth",
-                      message: "Google session expired. Please reconnect.",
-                    }),
-                    "permission-denied",
-                  );
-                }
-                throw retryErr;
-              }
-            }
-          }
-
-          // Network / other / transient force-refresh: try offline cache
-          // Empty filtered list is still offline success (display + explicit join).
-          const cache = await loadOfflineCache();
-          requireCurrent(context);
-          if (cache !== null) {
-            console.warn("[calendar:google] Network failure; using offline cache");
-            return calendarOfflineOk(cache.events, cache.observedAt, cache.cachedAt);
-          }
-
-          const message = err instanceof Error ? err.message : String(err);
-          return calendarErr(
-            formatAppError({
-              kind: "calendar-network",
-              message: message || "Can't reach Google Calendar",
-            }),
-            "runtime",
-          );
+          wait.throttledPolls++;
+          // Half fixed, half random: copies that share a quota should not come back together.
+          const pause = Math.max(ceiling * (0.5 + random() / 2), poll.throttle.retryAfterMs ?? 0);
+          wait.until = Math.max(wait.until, Date.now() + pause);
+        } else if (result.kind === "ok" && result.source === "live") {
+          calendarLog.working("events");
+          wait.until = 0;
+          wait.throttledPolls = 0;
         }
+        return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        console.error("[calendar:google] getEvents error:", err);
+        if (poll.isCurrent()) calendarLog.failing("events", { error: err });
         return calendarErr(formatAppError({ kind: "calendar-runtime", message }), "runtime");
       } finally {
         budget.cleanup();
@@ -817,32 +726,29 @@ export function createGoogleCalendarProvider(): CalendarProvider {
       if (isGoogleOAuthInFlight()) return "not-determined";
       if (!isGoogleOAuthConfigured()) return "denied";
       const tokens = await loadGoogleTokens();
-      return tokens !== null ? "granted" : "not-determined";
+      if (tokens === null) return "not-determined";
+      return hasCalendarScope(tokens) ? "granted" : "denied";
     },
 
     async requestPermission(): Promise<CalendarPermission> {
       if (!isGoogleOAuthConfigured()) {
-        console.error("[calendar:google] GOOGLE_OAUTH_CLIENT_ID is not configured");
+        calendarLog.error("sign-in-failed", { reason: "client-id-missing" });
         return "denied";
       }
       const result = await runGooglePkceLogin();
-      if (result === "granted") return "granted";
-      if (result === "denied") return "denied";
-      return "not-determined";
+      if (result === "granted") backoff = { until: 0, throttledPolls: 0 };
+      return result;
     },
 
     async disconnect(): Promise<void> {
-      lifecycleGeneration++;
       pollRevision++;
       workingPairs.clear();
+      backoff = { until: 0, throttledPolls: 0 };
       abortGoogleTokenRefreshLifecycle();
-      const clear = async (): Promise<void> => {
-        await clearGoogleTokens();
-        await clearAllGoogleSyncTokens();
-        await clearOfflineCache();
-      };
-      disconnectBarrier = disconnectBarrier.then(clear, clear);
-      await disconnectBarrier;
+      const cleanup = disconnectBarrier.then(deleteAccountFiles);
+      // Polls wait until the cleanup is over, whether or not it worked.
+      disconnectBarrier = cleanup.catch(() => undefined);
+      await cleanup;
     },
 
     async getAccountLabel(): Promise<string | null> {
