@@ -1,6 +1,10 @@
 import { defineConfig } from "@rsbuild/core";
 
+/** `scripts/dev.ts` points Electron at this port, so the server must never move to another one. */
+export const DEV_SERVER_PORT = 5173;
+
 export default defineConfig({
+  server: { port: DEV_SERVER_PORT, strictPort: true },
   environments: {
     main: {
       source: {
