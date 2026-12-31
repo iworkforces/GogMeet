@@ -1,5 +1,7 @@
 import { shell } from "electron";
 
+import { systemLog } from "./log.js";
+
 const SYSTEM_SETTINGS_ROOT = "x-apple.systempreferences:";
 
 /** Best-effort pane URLs — may no-op on some macOS versions; always fall back. */
@@ -28,6 +30,6 @@ export async function openSystemSettings(pane: SystemSettingsPane): Promise<void
     }
   }
   await shell.openExternal(SYSTEM_SETTINGS_ROOT).catch((err: unknown) => {
-    console.error("[system-settings] Failed to open System Settings:", err);
+    systemLog.error("system-settings-failed", { error: err });
   });
 }

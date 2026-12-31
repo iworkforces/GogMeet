@@ -9,6 +9,7 @@ vi.mock("electron", () => ({
 }));
 
 import { openSystemSettings } from "../../src/main/utils/system-settings.js";
+import { captureLog } from "../helpers/main-log.js";
 
 describe("openSystemSettings", () => {
   beforeEach(() => {
@@ -30,5 +31,14 @@ describe("openSystemSettings", () => {
       .mockResolvedValueOnce(undefined);
     await openSystemSettings("calendars");
     expect(mockOpenExternal).toHaveBeenLastCalledWith("x-apple.systempreferences:");
+  });
+
+  it("logs only that nothing could be opened", async () => {
+    mockOpenExternal.mockRejectedValue(new Error("no application knows x-apple"));
+    const lines = captureLog();
+    await openSystemSettings("calendars");
+    expect(lines).toEqual([
+      "[error] (system) system-settings-failed error=Error message=[redacted]",
+    ]);
   });
 });
