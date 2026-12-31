@@ -123,18 +123,15 @@ jobs:
           if [ ${#source_files[@]} -eq 0 ]; then
             exit 0
           fi
-          # Report-only for changed sources: no percentage floors (global floors
-          # still apply to "Test with coverage"). Without disabling thresholds,
-          # vitest.workspace floors fail this step when related tests leave
-          # package-only probe/bootstrap branches unexercised.
+          # Report-only for changed sources: no percentage floors (they still
+          # apply to "Test with coverage"). Related tests leave files untouched,
+          # so the floors in vitest.workspace.ts would fail this step. Setting
+          # the four overall floors to 0 would leave the floors per area on.
           bun x vitest related --run -c vitest.workspace.ts \
             --coverage.enabled \
             --coverage.changed "$BASE_SHA" \
             --coverage.reporter=text \
-            --coverage.thresholds.lines=0 \
-            --coverage.thresholds.functions=0 \
-            --coverage.thresholds.statements=0 \
-            --coverage.thresholds.branches=0 \
+            --coverage.thresholds=false \
             "${source_files[@]}"
 
   validate-node:
