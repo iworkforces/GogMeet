@@ -783,3 +783,89 @@ describe("fresh scheduler state", () => {
     expect(fresh.cancelledEvents.has(asTestEventId("evt-2"))).toBe(false);
   });
 });
+
+describe("tray title ownership with a meeting in progress", () => {
+  const MINUTE = 60_000;
+  let titles: Array<[string | null, number | undefined, boolean | undefined]>;
+  let countdown: typeof import("../../src/main/scheduler/countdown.js");
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    // Ownership spans both countdown modules, so this suite runs the real one.
+    countdown = await vi.importActual<typeof import("../../src/main/scheduler/countdown.js")>(
+      "../../src/main/scheduler/countdown.js",
+    );
+    vi.mocked(resolveActiveTitleEvent).mockImplementation(countdown.resolveActiveTitleEvent);
+    vi.mocked(startInMeetingCountdown).mockImplementation(countdown.startInMeetingCountdown);
+    vi.mocked(preventSleep).mockClear();
+    vi.mocked(allowSleep).mockClear();
+    titles = [];
+    state.onTrayTitleUpdate = (title, mins, inMeeting) => titles.push([title, mins, inMeeting]);
+    initPowerCallbacks({ getPollInterval: () => 2 * MINUTE, preventSleep, allowSleep });
+  });
+
+  afterEach(() => {
+    vi.mocked(resolveActiveTitleEvent).mockReset();
+    vi.mocked(startInMeetingCountdown).mockReset();
+    vi.useRealTimers();
+  });
+
+  function overlap(): { readonly endMs: number } {
+    const now = Date.now();
+    const current = { title: "Current", startMs: now - 25 * MINUTE, endMs: now + 5 * MINUTE };
+    const next = { title: "Next", startMs: now + 10 * MINUTE, endMs: now + 20 * MINUTE };
+    state.scheduledEventData.set("current", { ...current, meetUrl: undefined });
+    state.scheduledEventData.set("next", { ...next, meetUrl: undefined });
+    // The upcoming countdown owns the title first, then the running meeting takes over.
+    scheduleTitleCountdown(
+      makeParams({ eventId: "next", eventTitle: "Next", ...next, now }),
+      state.titleTimers,
+      state.countdownIntervals,
+      state.clearTimers,
+    );
+    countdown.startInMeetingCountdown(runtime, asTestEventId("current"), current);
+    titles.length = 0;
+    return current;
+  }
+
+  it("lets only the running meeting write the title until it ends", () => {
+    overlap();
+
+    vi.advanceTimersByTime(4 * MINUTE);
+
+    expect(titles).toEqual([
+      ["Current", 4, true],
+      ["Current", 3, true],
+      ["Current", 2, true],
+      ["Current", 1, true],
+    ]);
+  });
+
+  it("shows the upcoming countdown as soon as the running meeting ends", () => {
+    const current = overlap();
+    vi.advanceTimersByTime(5 * MINUTE - 1);
+    titles.length = 0;
+
+    vi.advanceTimersByTime(1);
+
+    expect(Date.now()).toBe(current.endMs);
+    expect(titles).toContainEqual(["Next", 5, undefined]);
+    expect(titles.filter(([title]) => title === "Current")).toEqual([]);
+  });
+
+  it("keeps the upcoming blocker and start transition, and releases every blocker", () => {
+    overlap();
+    expect(preventSleep).toHaveBeenCalledOnce();
+    expect(allowSleep).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(10 * MINUTE);
+    expect(state.inMeetingIntervals.has(asTestEventId("next"))).toBe(true);
+    expect(titles.at(-1)).toEqual(["Next", 10, true]);
+
+    vi.advanceTimersByTime(10 * MINUTE);
+    expect(allowSleep).toHaveBeenCalledOnce();
+    expect(preventSleep).toHaveBeenCalledOnce();
+    expect(state.inMeetingIntervals.size).toBe(0);
+    expect(titles.at(-1)?.[0]).toBeNull();
+  });
+});

@@ -1,9 +1,8 @@
 import type { EventId } from "../../domain/entities/brand.js";
+import { TITLE_BEFORE_MS } from "./core/plan-schedule.js";
 import { resolveActiveTitleEvent, startInMeetingCountdown } from "./countdown.js";
 import type { SchedulerRuntime } from "./runtime.js";
-
-/** How long before meeting start to show the tray title (ms) */
-const TITLE_BEFORE_MS: number = 30 * 60 * 1000; // 30 minutes
+import { isInMeetingTitleActive } from "./state/index.js";
 
 export { TITLE_BEFORE_MS };
 
@@ -20,7 +19,7 @@ export interface TitleCountdownParams {
 function tickCountdown(runtime: SchedulerRuntime, params: TitleCountdownParams): void {
   const { state } = runtime;
   // Only update tray if this event currently owns the title
-  if (params.eventId !== state.activeTitleEventId) return;
+  if (params.eventId !== state.activeTitleEventId || isInMeetingTitleActive(state)) return;
   const data = state.scheduledEventData.get(params.eventId);
   if (!data) return;
   const remaining = Math.ceil((data.startMs - Date.now()) / 60_000);
