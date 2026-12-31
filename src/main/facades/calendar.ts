@@ -1,5 +1,12 @@
-import type { CalendarPublication } from "../../domain/entities/calendar-publication.js";
-import type { CalendarPermission, CalendarResult } from "../../domain/entities/calendar-result.js";
+import type {
+  CalendarPublication,
+  CalendarRefreshReason,
+} from "../../domain/entities/calendar-publication.js";
+import {
+  calendarErr,
+  type CalendarPermission,
+  type CalendarResult,
+} from "../../domain/entities/calendar-result.js";
 import type { CalendarUiState } from "../../domain/entities/calendar-ui-state.js";
 import { defaultCalendarUiState } from "../../domain/entities/calendar-ui-state.js";
 import type { MeetingEvent } from "../../domain/entities/meeting-event.js";
@@ -23,6 +30,7 @@ import { getActiveCalendarProvider, resetCalendarProvider } from "../calendar/fa
 import { createCalendarRefreshCoordinator } from "../calendar/refresh-coordinator.js";
 import { mainBus } from "../events.js";
 import { isDarwin } from "../platform/os.js";
+import { calendarLog } from "../utils/log.js";
 
 export interface CalendarFacadeDependencies {
   readonly resolveProvider?: () => Promise<CalendarProvider>;
@@ -33,7 +41,9 @@ export interface CalendarFacadeDependencies {
 
 export interface CalendarFacade {
   readonly getCalendarUiState: () => CalendarUiState;
-  readonly refreshCalendarPublication: () => Promise<CalendarPublication>;
+  readonly refreshCalendarPublication: (
+    reason?: CalendarRefreshReason,
+  ) => Promise<CalendarPublication>;
   readonly getCalendarEventsResult: () => Promise<CalendarResult>;
   readonly getLastPublication: () => CalendarPublication | null;
   readonly cancelActiveCalendarRefresh: () => void;
@@ -61,7 +71,7 @@ interface PendingProviderResolution {
 
 function asCalendarPort(provider: CalendarProvider): CalendarPort {
   const port: CalendarPort = {
-    getEvents: (signal) => provider.getEvents(signal),
+    getEvents: (signal, reason) => provider.getEvents(signal, reason),
     getPermissionStatus: () => provider.getPermissionStatus(),
     requestPermission: () => provider.requestPermission(),
   };
@@ -93,6 +103,8 @@ export function createCalendarFacade(
   let cachedProvider: CalendarProvider | null = null;
   let pendingProviderResolution: PendingProviderResolution | null = null;
   let calendarPort: CalendarPort | null = null;
+  /** Last answer of a provider. It belongs to the build, so it outlives a provider reset. */
+  let oauthConfigured = false;
   let getMeetings: GetMeetings | null = null;
   let requestAccess: RequestCalendarAccess | null = null;
   let permissionStatus: GetCalendarPermissionStatus | null = null;
@@ -139,7 +151,8 @@ export function createCalendarFacade(
   function getLazyCalendarPort(): CalendarPort {
     if (calendarPort !== null) return calendarPort;
     calendarPort = {
-      getEvents: async (signal) => asCalendarPort(await resolveProvider()).getEvents(signal),
+      getEvents: async (signal, reason) =>
+        asCalendarPort(await resolveProvider()).getEvents(signal, reason),
       getPermissionStatus: async () =>
         asCalendarPort(await resolveProvider()).getPermissionStatus(),
       requestPermission: async () => asCalendarPort(await resolveProvider()).requestPermission(),
@@ -147,7 +160,10 @@ export function createCalendarFacade(
       warmup: async () => asCalendarPort(await resolveProvider()).warmup?.(),
       getAccountLabel: async () =>
         (await asCalendarPort(await resolveProvider()).getAccountLabel?.()) ?? null,
-      isOAuthConfigured: () => cachedProvider?.isOAuthConfigured?.() ?? false,
+      isOAuthConfigured: () => {
+        oauthConfigured = cachedProvider?.isOAuthConfigured?.() ?? oauthConfigured;
+        return oauthConfigured;
+      },
       isOAuthInFlight: () => cachedProvider?.isOAuthInFlight?.() ?? false,
     };
     return calendarPort;
@@ -175,6 +191,7 @@ export function createCalendarFacade(
       setCachedPermission: (status) => {
         cachedPermissionStatus = status;
       },
+      reportFailure: (error) => calendarLog.error("access-request-failed", { error }),
     });
     return requestAccess;
   }
@@ -213,20 +230,32 @@ export function createCalendarFacade(
     return disconnect;
   }
 
-  const refreshCoordinator = createCalendarRefreshCoordinator((signal) =>
-    getMeetingsUseCase().execute(signal),
+  const refreshCoordinator = createCalendarRefreshCoordinator((signal, reason) =>
+    getMeetingsUseCase().execute(signal, reason),
   );
 
+  /** Replaces the last publication, which still lists the old account's meetings. */
+  function publishDisconnected(): void {
+    refreshCoordinator.reset(
+      calendarErr(uiState.lastError ?? "Calendar disconnected", "permission-denied"),
+    );
+  }
+
   async function disconnectCalendar(): Promise<void> {
-    refreshCoordinator.cancel();
+    publishDisconnected();
     resetPermissionLifecycle();
     providerLifecycleGeneration += 1;
-    await getDisconnectUseCase().execute();
+    try {
+      await getDisconnectUseCase().execute();
+    } finally {
+      // A refresh may have started or finished while the provider was still cleaning up.
+      publishDisconnected();
+    }
   }
 
   return {
     getCalendarUiState: () => uiState,
-    refreshCalendarPublication: () => refreshCoordinator.requestRefresh(),
+    refreshCalendarPublication: (reason) => refreshCoordinator.requestRefresh(reason),
     getCalendarEventsResult: async () => (await refreshCoordinator.requestRefresh()).result,
     getLastPublication: () => refreshCoordinator.getLastPublication(),
     cancelActiveCalendarRefresh: () => refreshCoordinator.cancel(),

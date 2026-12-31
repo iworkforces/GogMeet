@@ -3,7 +3,10 @@ import type {
   CalendarResult,
   CalendarResultOkLive,
 } from "../../src/domain/entities/calendar-result.js";
-import type { CalendarUiState } from "../../src/domain/entities/calendar-ui-state.js";
+import {
+  defaultCalendarUiState,
+  type CalendarUiState,
+} from "../../src/domain/entities/calendar-ui-state.js";
 import type { CalendarProvider } from "../../src/main/calendar/provider.js";
 import { CalendarRefreshCancelledError } from "../../src/main/calendar/refresh-coordinator.js";
 import { createCalendarFacade } from "../../src/main/facades/calendar.js";
@@ -74,6 +77,18 @@ describe("calendar facade lifecycle", () => {
     expect(provider.getPermissionStatus).toHaveBeenCalledOnce();
   });
 
+  it("hands the refresh reason to the provider", async () => {
+    const provider = createProvider(liveResult("reason"));
+    const facade = createCalendarFacade({ resolveProvider: async () => provider });
+
+    await facade.refreshCalendarPublication("user");
+    await facade.refreshCalendarPublication();
+
+    expect(vi.mocked(provider.getEvents).mock.calls.map(([, reason]) => reason)).toEqual([
+      "user",
+      "background",
+    ]);
+  });
   it("does not publish when an AbortSignal-ignoring provider resolves after active refresh cancellation", async () => {
     const deferred = createDeferred<CalendarResult>();
     const provider = createProvider(liveResult("unused"));
@@ -125,7 +140,7 @@ describe("calendar facade lifecycle", () => {
       phase: "disconnected",
       events: null,
     });
-    expect(facade.getLastPublication()).toBeNull();
+    expect(facade.getLastPublication()?.result.kind).toBe("err");
   });
 
   it("rejects a delayed provider resolution invalidated by disconnect without caching or using it", async () => {
@@ -284,6 +299,38 @@ describe("calendar facade lifecycle", () => {
     });
   });
 
+  it.each([
+    ["finishes", true],
+    ["fails", false],
+  ])("forgets a publication that lands before the disconnect %s", async (_label, succeeds) => {
+    const cleanup = Promise.withResolvers<void>();
+    const provider = {
+      ...createProvider(liveResult("old account")),
+      disconnect: vi.fn(() => cleanup.promise),
+    } satisfies CalendarProvider;
+    const facade = createCalendarFacade({
+      resolveProvider: async () => provider,
+      resetProvider: vi.fn(),
+    });
+    await facade.refreshCalendarPublication();
+    facade.cancelActiveCalendarRefresh();
+    expect(facade.getLastPublication()?.result.kind).toBe("ok");
+
+    const disconnected = Promise.allSettled([facade.disconnectCalendar()]);
+    expect(facade.getLastPublication()?.result.kind).toBe("err");
+    await facade.refreshCalendarPublication();
+    expect(facade.getLastPublication()?.result.kind).toBe("ok");
+    if (succeeds) cleanup.resolve();
+    else cleanup.reject(new Error("Credential storage is locked"));
+
+    expect((await disconnected)[0].status).toBe(succeeds ? "fulfilled" : "rejected");
+    expect(facade.getLastPublication()?.result).toEqual({
+      kind: "err",
+      error: succeeds ? "Calendar disconnected" : "Credential storage is locked",
+      code: "permission-denied",
+    });
+  });
+
   it("keeps facade B refreshing when facade A disconnects and cancels its own refresh", async () => {
     const deferredA = createDeferred<CalendarResult>();
     const deferredB = createDeferred<CalendarResult>();
@@ -342,6 +389,87 @@ describe("calendar facade lifecycle", () => {
       phase: "offline-cached",
       cacheAgeMs: null,
       darwinPartialRefreshDiagnostics: null,
+    });
+  });
+
+  describe("connecting again after a disconnect", () => {
+    function connected(oauthConfigured: boolean, disconnect = vi.fn(async () => {})) {
+      const provider = {
+        ...createProvider(liveResult("first account")),
+        getAccountLabel: vi.fn().mockResolvedValue("first@example.com"),
+        isOAuthConfigured: () => oauthConfigured,
+        disconnect,
+      } satisfies CalendarProvider;
+      const published: CalendarUiState[] = [];
+      const facade = createCalendarFacade({
+        resolveProvider: async () => provider,
+        resetProvider: vi.fn(),
+        publisher: { publishCalendarStatus: (state) => published.push(state) },
+      });
+      return { facade, provider, published };
+    }
+
+    it.each([true, false])("publishes oauthConfigured %s, as before", async (oauthConfigured) => {
+      const { facade, provider, published } = connected(oauthConfigured);
+      await facade.refreshCalendarPublication();
+      expect(published.at(-1)).toMatchObject({ accountEmail: "first@example.com" });
+
+      await facade.disconnectCalendar();
+
+      expect(published.at(-1)).toEqual({ ...defaultCalendarUiState(), oauthConfigured });
+      expect(facade.getCalendarUiState()).toEqual(published.at(-1));
+      expect(provider.requestPermission).not.toHaveBeenCalled();
+    });
+
+    it("connects at once, and never says that this build cannot", async () => {
+      const { facade, provider, published } = connected(true);
+      await facade.refreshCalendarPublication();
+      published.length = 0;
+
+      await facade.disconnectCalendar();
+      expect(await facade.requestCalendarPermission()).toBe("granted");
+
+      expect(provider.requestPermission).toHaveBeenCalledOnce();
+      expect(provider.getEvents).toHaveBeenCalledOnce();
+      expect(published.map(({ phase, oauthConfigured }) => [phase, oauthConfigured])).toEqual([
+        ["disconnected", true],
+        ["connecting", true],
+        ["ready", true],
+      ]);
+    });
+
+    it("keeps Connect available when a poll fails before the provider is back", async () => {
+      const { facade } = connected(true);
+      await facade.refreshCalendarPublication();
+      await facade.disconnectCalendar();
+
+      facade.reportCalendarPollError("Calendar refresh cancelled", null);
+
+      expect(facade.getCalendarUiState().oauthConfigured).toBe(true);
+    });
+
+    it("agrees when the tray and Settings disconnect together", async () => {
+      const { facade, published } = connected(true);
+      await facade.refreshCalendarPublication();
+      published.length = 0;
+
+      await Promise.all([facade.disconnectCalendar(), facade.disconnectCalendar()]);
+
+      expect(published.map(({ oauthConfigured }) => oauthConfigured)).toEqual([true, true]);
+    });
+
+    it("shows why a disconnect left something behind until one succeeds", async () => {
+      const failure = new Error("Something was left behind.");
+      const disconnect = vi.fn(async () => {}).mockRejectedValueOnce(failure);
+      const { facade } = connected(true, disconnect);
+      await facade.refreshCalendarPublication();
+
+      await expect(facade.disconnectCalendar()).rejects.toBe(failure);
+      const state = { ...defaultCalendarUiState(), oauthConfigured: true };
+      expect(facade.getCalendarUiState()).toEqual({ ...state, lastError: failure.message });
+
+      await facade.disconnectCalendar();
+      expect(facade.getCalendarUiState()).toEqual(state);
     });
   });
 });
