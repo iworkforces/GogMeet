@@ -137,12 +137,12 @@ export function cancelStaleEntries(
   }
   // Prune Sets
   const nowMs = Date.now();
-  for (const [id, expiresAt] of s.firedEvents) {
+  for (const [id, { expiresAt }] of s.firedEvents) {
     if (!activeIds.has(id) && expiresAt < nowMs) {
       s.firedEvents.delete(id);
     }
   }
-  for (const [id, expiresAt] of s.alertFiredEvents) {
+  for (const [id, { expiresAt }] of s.alertFiredEvents) {
     if (!activeIds.has(id) && expiresAt < nowMs) {
       s.alertFiredEvents.delete(id);
     }

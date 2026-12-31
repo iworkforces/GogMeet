@@ -12,6 +12,18 @@ export interface ScheduledEventSnapshot {
   endMs: number;
 }
 
+/** Record that a meeting's open or alert fired. */
+export interface FiredEntry {
+  /** Start it fired for; undefined when the meeting was unknown at that moment. */
+  readonly startMs: number | undefined;
+  readonly expiresAt: number;
+}
+
+/** An entry covers the start it fired for. Without one it covers every start, to avoid repeats. */
+export function suppressesStart(entry: FiredEntry, startMs: number): boolean {
+  return entry.startMs === undefined || entry.startMs === startMs;
+}
+
 export interface TimersState {
   timers: Map<EventId, ReturnType<typeof setTimeout>>;
   alertTimers: Map<EventId, ReturnType<typeof setTimeout>>;
@@ -21,8 +33,8 @@ export interface TimersState {
   inMeetingIntervals: Map<EventId, ReturnType<typeof setInterval>>;
   inMeetingEndTimers: Map<EventId, ReturnType<typeof setTimeout>>;
   scheduledEventData: Map<EventId, ScheduledEventSnapshot>;
-  firedEvents: Map<EventId, number>;
-  alertFiredEvents: Map<EventId, number>;
+  firedEvents: Map<EventId, FiredEntry>;
+  alertFiredEvents: Map<EventId, FiredEntry>;
   alertOwners: Map<EventId, object>;
   /** Tracks events whose countdown has been cancelled to prevent clearHandle/cancel races */
   cancelledEvents: Set<EventId>;
@@ -38,8 +50,8 @@ export function createTimersState(): TimersState {
     inMeetingIntervals: new Map<EventId, ReturnType<typeof setInterval>>(),
     inMeetingEndTimers: new Map<EventId, ReturnType<typeof setTimeout>>(),
     scheduledEventData: new Map<EventId, ScheduledEventSnapshot>(),
-    firedEvents: new Map<EventId, number>(),
-    alertFiredEvents: new Map<EventId, number>(),
+    firedEvents: new Map<EventId, FiredEntry>(),
+    alertFiredEvents: new Map<EventId, FiredEntry>(),
     alertOwners: new Map<EventId, object>(),
     cancelledEvents: new Set<EventId>(),
   };

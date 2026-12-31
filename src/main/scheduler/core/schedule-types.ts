@@ -1,6 +1,6 @@
 import type { EventId, MeetUrl } from "../../../domain/entities/brand.js";
 import type { MeetingEvent } from "../../../domain/entities/meeting-event.js";
-import type { ScheduledEventSnapshot } from "../state/state-timers.js";
+import type { FiredEntry, ScheduledEventSnapshot } from "../state/state-timers.js";
 
 export type { ScheduledEventSnapshot };
 
@@ -64,12 +64,14 @@ export interface SchedulePlan {
 
 /** Read-only view of scheduler timer state for pure planning. */
 export interface ScheduleSnapshot {
-  readonly firedEvents: ReadonlyMap<EventId, number>;
-  readonly alertFiredEvents: ReadonlyMap<EventId, number>;
+  readonly firedEvents: ReadonlyMap<EventId, FiredEntry>;
+  readonly alertFiredEvents: ReadonlyMap<EventId, FiredEntry>;
   readonly pendingBrowserIds: ReadonlySet<EventId>;
   readonly scheduledEventData: ReadonlyMap<EventId, ScheduledEventSnapshot>;
   readonly inMeetingIds: ReadonlySet<EventId>;
   readonly activeTitleEventId: EventId | null;
+  /** Events with a title timer waiting or a countdown running. */
+  readonly armedTitleIds: ReadonlySet<EventId>;
   readonly previousActiveIds: ReadonlySet<EventId>;
 }
 

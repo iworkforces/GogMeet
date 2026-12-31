@@ -5,7 +5,10 @@ import type { MeetUrl } from "../../src/domain/entities/brand.js";
 import type { BrowserWindow } from "electron";
 import type { SchedulerRuntime } from "../../src/main/scheduler/runtime.js";
 import type { SchedulerFacade } from "../../src/main/scheduler/facade.js";
-import type { ScheduledEventSnapshot } from "../../src/main/scheduler/state/state-timers.js";
+import type {
+  FiredEntry,
+  ScheduledEventSnapshot,
+} from "../../src/main/scheduler/state/state-timers.js";
 import { schedulerTestContext } from "../helpers/scheduler-runtime.js";
 import { asTestEventId, asTestIsoUtc, createMockEvent } from "../helpers/test-utils.js";
 
@@ -118,8 +121,8 @@ type LegacySchedulerState = Omit<
   clearTimers: Map<string, ReturnType<typeof setTimeout>>;
   inMeetingIntervals: Map<string, ReturnType<typeof setInterval>>;
   inMeetingEndTimers: Map<string, ReturnType<typeof setTimeout>>;
-  firedEvents: Map<string, number>;
-  alertFiredEvents: Map<string, number>;
+  firedEvents: Map<string, FiredEntry>;
+  alertFiredEvents: Map<string, FiredEntry>;
   cancelledEvents: Set<string>;
   scheduledEventData: Map<string, ScheduledEventSnapshot>;
   activeTitleEventId: string | null;
@@ -270,7 +273,7 @@ describe("scheduleEvents", () => {
 
   it("firedEvents entries for removed events are pruned only after TTL expiry", () => {
     // Already-expired entry → pruned
-    firedEvents.set("B", Date.now() - 1);
+    firedEvents.set("B", { startMs: undefined, expiresAt: Date.now() - 1 });
     expect(firedEvents.has("B")).toBe(true);
     scheduleEvents([]);
     expect(firedEvents.has("B")).toBe(false);
@@ -278,7 +281,7 @@ describe("scheduleEvents", () => {
 
   it("firedEvents entries for removed events are retained until TTL expires", () => {
     // Future expiry → retained across polls (suppresses delete-and-readd re-fire)
-    firedEvents.set("B", Date.now() + 15 * 60_000);
+    firedEvents.set("B", { startMs: undefined, expiresAt: Date.now() + 15 * 60_000 });
     expect(firedEvents.has("B")).toBe(true);
     scheduleEvents([]);
     expect(firedEvents.has("B")).toBe(true);
@@ -290,7 +293,7 @@ describe("scheduleEvents", () => {
       startDate: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
     });
 
-    firedEvents.set("B", Date.now() + 15 * 60_000);
+    firedEvents.set("B", { startMs: undefined, expiresAt: Date.now() + 15 * 60_000 });
     scheduleEvents([]);
     scheduleEvents([event]);
 
@@ -304,7 +307,7 @@ describe("scheduleEvents", () => {
       startDate: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
     });
 
-    firedEvents.set("B", Date.now() - 1);
+    firedEvents.set("B", { startMs: undefined, expiresAt: Date.now() - 1 });
     scheduleEvents([]);
     scheduleEvents([event]);
 
@@ -318,7 +321,7 @@ describe("scheduleEvents", () => {
       startDate: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
     });
 
-    alertFiredEvents.set("B", Date.now() + 15 * 60_000);
+    alertFiredEvents.set("B", { startMs: undefined, expiresAt: Date.now() + 15 * 60_000 });
     scheduleEvents([]);
     scheduleEvents([event]);
 
@@ -332,7 +335,7 @@ describe("scheduleEvents", () => {
       startDate: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
     });
 
-    alertFiredEvents.set("B", Date.now() - 1);
+    alertFiredEvents.set("B", { startMs: undefined, expiresAt: Date.now() - 1 });
     scheduleEvents([]);
     scheduleEvents([event]);
 
@@ -356,7 +359,7 @@ describe("scheduleEvents", () => {
     const startMs = new Date(startDate).getTime();
 
     // Mark as already fired
-    firedEvents.set("C", Date.now() + 30 * 60_000 + 15 * 60_000);
+    firedEvents.set("C", { startMs, expiresAt: Date.now() + 30 * 60_000 + 15 * 60_000 });
     scheduledEventData.set("C", {
       title: "Test Meeting",
       meetUrl: event.meetUrl,
@@ -1370,7 +1373,10 @@ describe("F5: in-progress auto-open suppression after meeting start", () => {
       endDate: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
       meetUrl: "https://meet.google.com/already-fired",
     });
-    stateModule.state.firedEvents.set(event.id, Date.now());
+    stateModule.state.firedEvents.set(event.id, {
+      startMs: Date.parse(event.startDate),
+      expiresAt: Date.now(),
+    });
 
     scheduleEvents([event]);
     vi.advanceTimersByTime(50);

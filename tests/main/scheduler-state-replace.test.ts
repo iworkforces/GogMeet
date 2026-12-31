@@ -130,11 +130,12 @@ describe("scheduler state replacement contracts", () => {
       id,
       setInterval(() => {}, 60_000),
     );
-    state.firedEvents.set(id, 123);
+    const fired = { startMs: 100, expiresAt: 123 };
+    state.firedEvents.set(id, fired);
 
     clearSchedulerResources(state, { preserveFiredState: true });
 
     expect(allowSleep).toHaveBeenCalledOnce();
-    expect(state.firedEvents.get(id)).toBe(123);
+    expect(state.firedEvents.get(id)).toBe(fired);
   });
 });
