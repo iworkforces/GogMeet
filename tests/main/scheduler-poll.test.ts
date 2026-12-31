@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { CalendarResult } from "../../src/domain/entities/calendar-result.js";
 import { calendarLiveOk, calendarOfflineOk } from "../../src/domain/entities/calendar-result.js";
+import type { CalendarPublication } from "../../src/domain/entities/calendar-publication.js";
 import type { MeetingEvent } from "../../src/domain/entities/meeting-event.js";
 import type { SchedulerRuntime } from "../../src/main/scheduler/runtime.js";
 import type { SchedulerFacade } from "../../src/main/scheduler/facade.js";
 import type { SchedulerTestContext } from "../helpers/scheduler-runtime.js";
+import { captureLog } from "../helpers/main-log.js";
 import { schedulerTestContext } from "../helpers/scheduler-runtime.js";
 import {
   createMockEvent,
@@ -29,8 +31,15 @@ vi.mock("../../src/main/system/power.js", () => ({
   allowSleep: vi.fn(),
 }));
 
+vi.mock("../../src/main/windows/alert-window.js", () => ({ showAlert: vi.fn() }));
+
+const { showAlert } = await import("../../src/main/windows/alert-window.js");
 const { createSchedulerFacade } = await import("../../src/main/scheduler/facade.js");
 const { mainBus } = await import("../../src/main/events.js");
+const { CalendarRefreshCancelledError } =
+  await import("../../src/main/calendar/refresh-coordinator.js");
+const { _resetPerfTraceForTests, getPerfTraceRecords } =
+  await import("../../src/main/utils/performance-trace.js");
 
 const { poll: pollImpl, republishUiForDisplayTick: republishUiImpl } =
   await import("../../src/main/scheduler/poll.js");
@@ -419,7 +428,7 @@ describe("poll()", () => {
   });
 
   it("fires threshold cleanup exactly once across consecutive errors past MAX (one-shot)", async () => {
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
     vi.mocked(refreshCalendarPublication).mockResolvedValue({
       publicationGeneration: 1,
       result: { kind: "err", error: "permission denied", code: "unknown" },
@@ -431,12 +440,30 @@ describe("poll()", () => {
     await poll(); // already past threshold — must NOT re-fire
     await poll();
 
-    const thresholdLogs = errSpy.mock.calls.filter(
+    const thresholdLogs = debug.mock.calls.filter(
       ([msg]) =>
         typeof msg === "string" && msg.includes("consecutive errors \u2014 cleared tray title"),
     );
     expect(thresholdLogs).toHaveLength(1);
-    errSpy.mockRestore();
+    debug.mockRestore();
+  });
+
+  it("logs a weekend of polls that throw in two lines", async () => {
+    const lines = captureLog();
+    vi.mocked(refreshCalendarPublication).mockRejectedValue(new TypeError("Salary talk"));
+    for (let n = 0; n < 1860; n++) await poll();
+    expect(lines).toEqual(["[warn] (scheduler) poll-failed error=TypeError message=[redacted]"]);
+
+    // Whoever reads the calendar has logged why this one failed. The poll itself worked.
+    vi.mocked(refreshCalendarPublication).mockResolvedValue({
+      publicationGeneration: 1,
+      result: { kind: "err", error: "Salary talk", code: "runtime" },
+    });
+    await poll();
+    await poll();
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain("[info] (scheduler) poll-failure-ended error=TypeError ");
+    expect(lines[1]).toContain(" failures=1860 ");
   });
 
   it("resets activeInMeetingEventId after MAX_CONSECUTIVE_ERRORS", async () => {
@@ -1133,7 +1160,7 @@ describe("restartScheduler", () => {
   it("ignores a pre-restart rejected poll before current-generation error state", async () => {
     const stalePoll = createDeferred<{ publicationGeneration: number; result: CalendarResult }>();
     const currentPoll = createDeferred<{ publicationGeneration: number; result: CalendarResult }>();
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines = captureLog();
     vi.mocked(refreshCalendarPublication)
       .mockReturnValueOnce(stalePoll.promise)
       .mockReturnValueOnce(currentPoll.promise);
@@ -1146,7 +1173,7 @@ describe("restartScheduler", () => {
     await Promise.resolve();
 
     const errorsAfterStale = stateModule.getConsecutiveErrors();
-    const logsAfterStale = errorSpy.mock.calls.length;
+    const linesAfterStale = [...lines];
 
     currentPoll.resolve({
       publicationGeneration: 2,
@@ -1159,12 +1186,11 @@ describe("restartScheduler", () => {
       },
     });
     await vi.advanceTimersByTimeAsync(0);
-    errorSpy.mockRestore();
     stopScheduler();
 
     expect(refreshCalendarPublication).toHaveBeenCalledTimes(2);
     expect(errorsAfterStale).toBe(0);
-    expect(logsAfterStale).toBe(0);
+    expect(linesAfterStale).toEqual([]);
     expect(stateModule.getConsecutiveErrors()).toBe(0);
   });
 });
@@ -1220,5 +1246,284 @@ describe("fresh runtime defaults", () => {
     refreshStateRefs();
 
     expect(countdownIntervals.size).toBe(0);
+  });
+});
+
+describe("automation across degraded, denied and failed polls", () => {
+  const MINUTE = 60_000;
+  let preventSleep: ReturnType<typeof vi.fn>;
+  let allowSleep: ReturnType<typeof vi.fn>;
+
+  function meetingIn(delayMs: number, id = "watched"): MeetingEvent {
+    const startMs = Date.now() + delayMs;
+    return makeEvent({
+      id: asTestEventId(id),
+      startDate: asTestIsoUtc(new Date(startMs).toISOString()),
+      endDate: asTestIsoUtc(new Date(startMs + 30 * MINUTE).toISOString()),
+    });
+  }
+
+  function calendarReturns(result: CalendarResult): void {
+    vi.mocked(refreshCalendarPublication).mockResolvedValue({ publicationGeneration: 1, result });
+  }
+
+  function armedCounts(): number[] {
+    const { state } = runtime;
+    return [
+      state.timers,
+      state.alertTimers,
+      state.titleTimers,
+      state.countdownIntervals,
+      state.clearTimers,
+      state.inMeetingIntervals,
+      state.inMeetingEndTimers,
+    ].map((timers) => timers.size);
+  }
+
+  function heldBlockers(): number {
+    return preventSleep.mock.calls.length - allowSleep.mock.calls.length;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 2, 12, 0));
+    vi.mocked(showAlert).mockClear();
+    resetFixture();
+    refreshStateRefs();
+    mockTrayCallback.mockClear();
+    facade.setTrayTitleCallback(mockTrayCallback);
+    preventSleep = vi.fn();
+    allowSleep = vi.fn();
+    initPowerCallbacks({ getPollInterval: () => 2 * MINUTE, preventSleep, allowSleep });
+  });
+
+  afterEach(() => {
+    facade.stop();
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["partial", (event: MeetingEvent) => calendarLiveOk([event], "partial")],
+    ["offline", (event: MeetingEvent) => calendarOfflineOk([event], Date.now(), Date.now())],
+  ])("arms a fired meeting that moved during a %s spell", async (_label, degraded) => {
+    const event = meetingIn(2 * MINUTE);
+    calendarReturns(calendarLiveOk([event], "complete"));
+    await poll();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(context.open).toHaveBeenCalledOnce();
+    expect(showAlert).toHaveBeenCalledOnce();
+
+    calendarReturns(degraded(event));
+    await poll();
+    expect(runtime.state.scheduledEventData.size).toBe(0);
+
+    const moved = meetingIn(20 * MINUTE);
+    calendarReturns(calendarLiveOk([moved], "complete"));
+    await poll();
+    await vi.advanceTimersByTimeAsync(19 * MINUTE);
+
+    expect(context.open).toHaveBeenCalledTimes(2);
+    expect(showAlert).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels all automatic work when access is denied and keeps the last list", async () => {
+    const running = meetingIn(-5 * MINUTE, "running");
+    const next = meetingIn(10 * MINUTE, "next");
+    const later = meetingIn(60 * MINUTE, "later");
+    const listed = calendarLiveOk([running, next, later], "complete");
+    calendarReturns(listed);
+    await poll();
+    expect(armedCounts()).toEqual([2, 2, 1, 1, 1, 1, 1]);
+    expect(heldBlockers()).toBe(1);
+
+    calendarReturns({ kind: "err", error: "Access denied", code: "permission-denied" });
+    await poll();
+
+    expect(armedCounts()).toEqual([0, 0, 0, 0, 0, 0, 0]);
+    expect(heldBlockers()).toBe(0);
+    expect(runtime.state.lastKnownEvents).toBe(listed);
+    await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(context.open).not.toHaveBeenCalled();
+    expect(showAlert).not.toHaveBeenCalled();
+  });
+
+  it("arms again after access returns without repeating what already fired", async () => {
+    const fired = meetingIn(3 * MINUTE, "fired");
+    const pending = meetingIn(10 * MINUTE, "pending");
+    calendarReturns(calendarLiveOk([fired, pending], "complete"));
+    await poll();
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(context.open).toHaveBeenCalledOnce();
+    expect(showAlert).toHaveBeenCalledOnce();
+
+    calendarReturns({ kind: "err", error: "Access denied", code: "permission-denied" });
+    await poll();
+    expect(heldBlockers()).toBe(0);
+    calendarReturns(calendarLiveOk([fired, pending], "complete"));
+    await poll();
+
+    expect([...runtime.state.timers.keys()]).toEqual([pending.id]);
+    expect([...runtime.state.alertTimers.keys()]).toEqual([pending.id]);
+    expect(heldBlockers()).toBe(2);
+    expect(mockTrayCallback).toHaveBeenLastCalledWith(fired.title, 1);
+    await vi.advanceTimersByTimeAsync(7 * MINUTE);
+    expect(context.open).toHaveBeenCalledTimes(2);
+    expect(showAlert).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(heldBlockers()).toBe(0);
+  });
+
+  it.each([
+    [
+      "a runtime error result",
+      () => calendarReturns({ kind: "err", error: "Helper crashed", code: "runtime" }),
+    ],
+    [
+      "a network timeout",
+      () =>
+        vi
+          .mocked(refreshCalendarPublication)
+          .mockRejectedValue(new DOMException("Request timed out", "TimeoutError")),
+    ],
+  ])("leaves armed timers alone after %s", async (_label, fail) => {
+    const event = meetingIn(10 * MINUTE);
+    calendarReturns(calendarLiveOk([event], "complete"));
+    await poll();
+    const open = runtime.state.timers.get(event.id);
+    const alert = runtime.state.alertTimers.get(event.id);
+
+    fail();
+    await poll();
+
+    expect(runtime.state.timers.get(event.id)).toBe(open);
+    expect(runtime.state.alertTimers.get(event.id)).toBe(alert);
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    expect(context.open).toHaveBeenCalledOnce();
+  });
+
+  it("restores the countdown after three failures and touches nothing else", async () => {
+    const event = meetingIn(20 * MINUTE);
+    calendarReturns(calendarLiveOk([event], "complete"));
+    await poll();
+    const open = runtime.state.timers.get(event.id);
+    const alert = runtime.state.alertTimers.get(event.id);
+    expect(heldBlockers()).toBe(1);
+
+    calendarReturns({ kind: "err", error: "Offline", code: "runtime" });
+    await poll();
+    await poll();
+    await poll();
+    expect(mockTrayCallback).toHaveBeenLastCalledWith(null);
+    expect(heldBlockers()).toBe(0);
+
+    calendarReturns(calendarLiveOk([event], "complete"));
+    await poll();
+    expect(mockTrayCallback).toHaveBeenLastCalledWith(event.title, 20);
+    await poll();
+    expect(heldBlockers()).toBe(1);
+    expect(runtime.state.timers.get(event.id)).toBe(open);
+    expect(runtime.state.alertTimers.get(event.id)).toBe(alert);
+
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(mockTrayCallback).toHaveBeenLastCalledWith(event.title, 19);
+    await vi.advanceTimersByTimeAsync(19 * MINUTE);
+    expect(mockTrayCallback).toHaveBeenLastCalledWith(event.title, 30, true);
+    expect(heldBlockers()).toBe(0);
+    facade.stop();
+    expect(heldBlockers()).toBe(0);
+  });
+
+  it("releases a restored countdown's blocker when the scheduler stops", async () => {
+    const event = meetingIn(20 * MINUTE);
+    calendarReturns(calendarLiveOk([event], "complete"));
+    await poll();
+    calendarReturns({ kind: "err", error: "Offline", code: "runtime" });
+    await poll();
+    await poll();
+    await poll();
+    calendarReturns(calendarLiveOk([event], "complete"));
+    await poll();
+    expect(heldBlockers()).toBe(1);
+
+    facade.stop();
+
+    expect(heldBlockers()).toBe(0);
+  });
+});
+
+describe("first poll of a launch", () => {
+  const event = createMockEvent({ title: "Salary talk" });
+
+  beforeEach(() => {
+    vi.stubEnv("GOGMEET_PERF_TRACE", "1");
+    _resetPerfTraceForTests();
+    vi.spyOn(console, "debug").mockImplementation(() => undefined);
+    createFreshFixture();
+  });
+
+  afterEach(() => {
+    facade.stop();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    _resetPerfTraceForTests();
+  });
+
+  const firstPollRows = (): string[] =>
+    getPerfTraceRecords()
+      .filter((row) => row.phase === "first-poll")
+      .map((row) => row.outcome);
+
+  it.each<[string, "ok" | "error", CalendarResult | Error]>([
+    ["a complete result", "ok", calendarLiveOk([event], "complete")],
+    ["a partial result", "ok", calendarLiveOk([event], "partial")],
+    ["an offline result", "ok", calendarOfflineOk([event], 1, 2)],
+    ["an error result", "error", { kind: "err", error: "Salary talk", code: "runtime" }],
+    ["an exception", "error", new Error("Salary talk")],
+  ])("%s is recorded as %s", async (_case, outcome, answer) => {
+    if (answer instanceof Error) refreshCalendarPublication.mockRejectedValueOnce(answer);
+    else
+      refreshCalendarPublication.mockResolvedValueOnce({
+        publicationGeneration: 1,
+        result: answer,
+      });
+
+    facade.start();
+
+    await expect(facade.whenFirstPollSettled()).resolves.toBe(outcome);
+    expect(firstPollRows()).toEqual([outcome]);
+    expect(JSON.stringify(getPerfTraceRecords())).not.toContain("Salary");
+  });
+
+  it("is the first one that was not cancelled, and only that one", async () => {
+    getLastPublication.mockReturnValue(null);
+    refreshCalendarPublication.mockRejectedValueOnce(new CalendarRefreshCancelledError());
+    const settled = vi.fn<(outcome: string) => void>();
+    void facade.whenFirstPollSettled().then(settled);
+
+    await facade.forcePoll({ reason: "user" });
+    expect(firstPollRows()).toEqual([]);
+    expect(settled).not.toHaveBeenCalled();
+
+    await facade.forcePoll({ reason: "user" });
+    refreshCalendarPublication.mockRejectedValueOnce(new Error("later"));
+    await facade.forcePoll({ reason: "user" });
+    expect(firstPollRows()).toEqual(["ok"]);
+    expect(settled).toHaveBeenCalledExactlyOnceWith("ok");
+  });
+
+  it("stays open while the calendar has not answered", async () => {
+    const answer = createDeferred<CalendarPublication>();
+    refreshCalendarPublication.mockReturnValueOnce(answer.promise);
+    const settled = vi.fn<(outcome: string) => void>();
+    void facade.whenFirstPollSettled().then(settled);
+
+    facade.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    expect(firstPollRows()).toEqual([]);
+
+    answer.resolve({ publicationGeneration: 1, result: calendarLiveOk([], "complete") });
+    await facade.whenFirstPollSettled();
+    expect(firstPollRows()).toEqual(["ok"]);
   });
 });

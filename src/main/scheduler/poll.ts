@@ -7,12 +7,16 @@ import {
   isCalendarLiveOk,
   isCalendarOk,
 } from "../../domain/entities/calendar-result.js";
-import type { CalendarPublication } from "../../domain/entities/calendar-publication.js";
+import type {
+  CalendarPublication,
+  CalendarRefreshReason,
+} from "../../domain/entities/calendar-publication.js";
 import type { MeetingEvent } from "../../domain/entities/meeting-event.js";
 import { typedSend } from "../ipc-handlers/shared.js";
 import { mainBus } from "../events.js";
 import { CalendarRefreshCancelledError } from "../calendar/refresh-coordinator.js";
 import { setDisplayHorizonEvents, clearDisplayHorizon } from "../system/display-horizon.js";
+import { schedulerLog } from "../utils/log.js";
 
 import { resolveActiveTitleEvent, clearAllDisplayTimers } from "./countdown.js";
 import { suspendAutomation } from "./suspend-automation.js";
@@ -42,7 +46,7 @@ function handleMaxConsecutiveErrors(runtime: SchedulerRuntime): void {
   clearAllDisplayTimers(runtime);
   runtime.state.activeInMeetingEventId = null;
   resolveActiveTitleEvent(runtime);
-  console.error(`[scheduler] ${MAX_CONSECUTIVE_ERRORS} consecutive errors — cleared tray title`);
+  console.debug(`[scheduler] ${MAX_CONSECUTIVE_ERRORS} consecutive errors — cleared tray title`);
 }
 
 /** Increment error counter and clear tray exactly once when threshold is crossed */
@@ -118,12 +122,14 @@ export function republishUiForDisplayTick(runtime: SchedulerRuntime): void {
 export async function poll(
   runtime: SchedulerRuntime,
   isCurrentGeneration: () => boolean = () => true,
+  reason: CalendarRefreshReason = "background",
 ): Promise<CalendarPublication | null> {
   const { state } = runtime;
   const { calendar } = runtime.dependencies;
   try {
-    const publication = await calendar.refreshCalendarPublication();
+    const publication = await calendar.refreshCalendarPublication(reason);
     if (!isCurrentGeneration()) return null;
+    schedulerLog.working("poll");
     const result = publication.result;
     recordCalendarResult(result);
     if (isCalendarOk(result)) {
@@ -141,7 +147,7 @@ export async function poll(
       }
       return publication;
     }
-    console.error("[scheduler] Calendar error:", result.error);
+    // The provider has logged the reason, once for as long as it lasts.
     // Still push error publication so renderer can update without a second fetch.
     publishPublicationToUi(runtime, publication);
     const lastEvents =
@@ -149,6 +155,9 @@ export async function poll(
         ? state.lastKnownEvents.events
         : null;
     calendar.reportCalendarPollError(result.error, lastEvents);
+    // Without access nobody can check the meetings behind the armed timers. Other
+    // failures keep them, so one bad request does not cancel a meeting.
+    if (result.code === "permission-denied") suspendAutomation(runtime);
     handlePollFailure(runtime);
     return publication;
   } catch (err) {
@@ -157,7 +166,7 @@ export async function poll(
       console.debug("[scheduler] Poll cancelled");
       return calendar.getLastPublication();
     }
-    console.error("[scheduler] Poll error:", err);
+    schedulerLog.failing("poll", { error: err });
     const message = err instanceof Error ? err.message : String(err);
     const lastEvents =
       state.lastKnownEvents && isCalendarOk(state.lastKnownEvents)
