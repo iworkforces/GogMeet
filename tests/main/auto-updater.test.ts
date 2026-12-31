@@ -1,6 +1,17 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { readdir, readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import type { Logger } from "electron-updater";
+import { captureLog } from "../helpers/main-log.js";
 
-const { mockAutoUpdater, mockLog, mockShowMessageBox, mockOpenExternal } = vi.hoisted(() => {
+const {
+  mockAutoUpdater,
+  mockNativeUpdater,
+  mockExecFile,
+  mockShowMessageBox,
+  mockOpenExternal,
+} = vi.hoisted(() => {
   const listeners = new Map<string, (...args: unknown[]) => void>();
   const mockAutoUpdater = {
     autoDownload: false,
@@ -16,6 +27,7 @@ const { mockAutoUpdater, mockLog, mockShowMessageBox, mockOpenExternal } = vi.ho
       downloadPromise: null,
     }),
     quitAndInstall: vi.fn(),
+    netSession: { closeAllConnections: vi.fn(async () => undefined) },
     _emit(event: string, ...args: unknown[]) {
       listeners.get(event)?.(...args);
     },
@@ -23,20 +35,29 @@ const { mockAutoUpdater, mockLog, mockShowMessageBox, mockOpenExternal } = vi.ho
       listeners.clear();
     },
   };
+  const nativeListeners = new Map<string, () => void>();
+  const mockNativeUpdater = {
+    on: vi.fn((event: string, handler: () => void) => {
+      nativeListeners.set(event, handler);
+    }),
+    _emit(event: string) {
+      nativeListeners.get(event)?.();
+    },
+    _clearListeners() {
+      nativeListeners.clear();
+    },
+  };
   return {
     mockAutoUpdater,
-    mockLog: {
-      info: vi.fn(),
-      error: vi.fn(),
-      warn: vi.fn(),
-      debug: vi.fn(),
-    },
+    mockNativeUpdater,
+    mockExecFile: vi.fn(),
     mockShowMessageBox: vi.fn().mockResolvedValue({ response: 0 }),
     mockOpenExternal: vi.fn().mockResolvedValue(undefined),
   };
 });
 
 vi.mock("electron", () => ({
+  autoUpdater: mockNativeUpdater,
   app: {
     isPackaged: true,
     getVersion: vi.fn().mockReturnValue("1.0.0"),
@@ -58,12 +79,10 @@ vi.mock("electron", () => ({
   },
 }));
 
+vi.mock("node:child_process", () => ({ execFile: mockExecFile }));
+
 vi.mock("electron-updater", () => ({
   autoUpdater: mockAutoUpdater,
-}));
-
-vi.mock("electron-log", () => ({
-  default: mockLog,
 }));
 
 vi.mock("../../src/main/platform/os.js", () => ({
@@ -103,6 +122,7 @@ import {
   parseMacDeveloperIdFromCodesignDvv,
   releasesUrl,
   CANONICAL_RELEASES_URL,
+  LIBRARY_REPORTS,
   getUpdateInstallPolicy,
   _resetAutoUpdaterForTests,
   _setAutoUpdaterTestHooks,
@@ -114,6 +134,7 @@ import {
   beginUpdateDialogSession,
   isUpdateSessionDismissed,
 } from "../../src/main/windows/update-window.js";
+import { isUpdateInstalling } from "../../src/main/windows/update-install.js";
 
 describe("isPortableInstall", () => {
   const keys = [
@@ -237,10 +258,11 @@ describe("initAutoUpdater", () => {
 
   it("skips updates for portable installs", async () => {
     process.env["PORTABLE_EXECUTABLE_DIR"] = "C:\\portable";
+    const lines = captureLog();
     initAutoUpdater();
     await vi.advanceTimersByTimeAsync(5000);
     expect(mockAutoUpdater.on).not.toHaveBeenCalled();
-    expect(mockLog.info).toHaveBeenCalledWith(expect.stringContaining("Portable install"));
+    expect(lines).toEqual(["[info] (updater) updates-disabled reason=portable"]);
   });
 
   it("configures full install mode on Windows and checks after 5s", async () => {
@@ -263,20 +285,64 @@ describe("initAutoUpdater", () => {
   });
 
   it("logs update events without dialog when no user session", async () => {
+    const lines = captureLog();
     initAutoUpdater();
     await vi.advanceTimersByTimeAsync(5000);
 
     mockAutoUpdater._emit("update-available", { version: "2.0.0" });
     mockAutoUpdater._emit("update-downloaded", { version: "2.0.0" });
-    mockAutoUpdater._emit("error", new Error("network error"));
+    mockAutoUpdater._emit("update-not-available", { version: "latest <b>" });
+    mockAutoUpdater._emit("error", new Error("404 https://github.com/secret/latest.yml"));
 
-    expect(mockLog.info).toHaveBeenCalledWith(expect.stringContaining("2.0.0"));
+    expect(lines).toEqual([
+      "[info] (updater) configured part=full",
+      "[info] (updater) update-available version=2.0.0",
+      "[info] (updater) update-downloaded version=2.0.0",
+      "[info] (updater) no-update",
+      "[warn] (updater) update-failed error=Error message=[redacted]",
+    ]);
     expect(mockShowMessageBox).not.toHaveBeenCalled();
     expect(getUpdaterUiState()).toBe("ready-to-install");
   });
 
-  it("skips background check when manual session is active", async () => {
-    let resolveCheck: (v: unknown) => void = () => {};
+  it("keeps our word for what electron-updater reports, never its own text", async () => {
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(5000);
+    const lines = captureLog();
+    const { info, warn, error } = mockAutoUpdater.logger.As<Required<Logger>>();
+
+    info("Checking for update");
+    info("Found version 2.0.0 (url: https://github.com/secret/GogMeet-2.0.0.exe)");
+    info("Staging percentage: 0.5, percentage: 0.1, user id: 7f3c-secret");
+    info("New version 2.0.0 has been downloaded to C:\\Users\\jane\\pending\\GogMeet.exe");
+    error("Error: net::ERR_FAILED\n    at C:\\Users\\jane\\app.asar\\main.js:1:1");
+    expect(lines).toEqual([]);
+
+    error("Cannot download differentially, fallback to full download: Error: https://secret");
+    warn("sha512 checksum mismatch after full download of C:\\Users\\jane\\GogMeet.exe: broken");
+    warn("Sign verification failed, installer signed with incorrect certificate: jane");
+    warn("Cannot execute ConvertTo-Json: jane. Ignoring signature validation due to unsupported");
+    info('Cannot run installer: error code: EACCES, error message: "spawn C:\\Users\\jane"');
+    info("Auto install update on quit");
+    expect(lines).toEqual([
+      "[error] (updater) library-report reason=differential-download-failed",
+      "[warn] (updater) library-report reason=checksum-mismatch",
+      "[warn] (updater) library-report reason=signature-wrong",
+      "[warn] (updater) library-report reason=signature-not-checked",
+      "[info] (updater) library-report reason=installer-not-started",
+      "[info] (updater) library-report reason=installing-on-quit",
+    ]);
+  });
+
+  it("looks for words that the installed electron-updater still uses", async () => {
+    const folder = dirname(createRequire(import.meta.url).resolve("electron-updater"));
+    const files = (await readdir(folder)).filter((name) => name.endsWith(".js"));
+    const sources = await Promise.all(files.map((name) => readFile(join(folder, name), "utf8")));
+    const library = sources.join("\n");
+    for (const [, words] of LIBRARY_REPORTS) expect(library).toContain(words);
+  });
+
+  it("skips background check when manual session is active", async () => {    let resolveCheck: (v: unknown) => void = () => {};
     mockAutoUpdater.checkForUpdates.mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -652,6 +718,7 @@ describe("checkForUpdatesManual", () => {
       throw new Error("install boom");
     });
     mockShowMessageBox.mockResolvedValue({ response: 0 }); // Restart Now, then Open Releases
+    const lines = captureLog();
 
     const manual = checkForUpdatesManual();
     await vi.waitFor(() => {
@@ -661,10 +728,7 @@ describe("checkForUpdatesManual", () => {
     resolveDownload();
     await manual;
 
-    expect(mockLog.error).toHaveBeenCalledWith(
-      expect.stringContaining("quitAndInstall failed"),
-      expect.any(Error),
-    );
+    expect(lines.at(-1)).toBe("[error] (updater) install-failed error=Error message=[redacted]");
     expect(mockShowMessageBox).toHaveBeenCalledWith(
       expect.objectContaining({
         message: expect.stringContaining("Couldn’t install"),
@@ -775,11 +839,9 @@ describe("checkForUpdatesManual", () => {
     setUpdaterUiStateListener(() => {
       throw new Error("listener boom");
     });
+    const lines = captureLog();
     await checkForUpdatesManual();
-    expect(mockLog.error).toHaveBeenCalledWith(
-      expect.stringContaining("uiStateListener"),
-      expect.any(Error),
-    );
+    expect(lines).toContain("[error] (updater) menu-update-failed error=Error message=[redacted]");
   });
 
   it("begins a fresh dialog session on every manual check", async () => {
@@ -903,5 +965,611 @@ describe("checkForUpdatesManual", () => {
     expect(getUpdaterUiState()).toBe("ready-to-install");
     expect(getUpdaterMenuPresentation().enabled).toBe(true);
     vi.mocked(isUpdateSessionDismissed).mockReturnValue(false);
+  });
+});
+
+describe("installing an update", () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockAutoUpdater._clearListeners();
+    mockNativeUpdater._clearListeners();
+    mockAutoUpdater.quitAndInstall.mockReset();
+    _resetAutoUpdaterForTests();
+    _setAutoUpdaterTestHooks({
+      // Restart Now on the ready dialog, plain dismissal on the failure dialog.
+      showMessageBox: async (options) => ({
+        response: options.buttons?.[0] === "Restart Now" ? 0 : 1,
+      }),
+      openExternal: mockOpenExternal,
+      isMacInstallEligible: async () => true,
+    });
+    vi.mocked(isUpdateSessionDismissed).mockReturnValue(false);
+    mockAutoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: true,
+      updateInfo: { version: "2.0.0" },
+      downloadPromise: Promise.resolve(["/tmp/update.zip"]),
+    });
+  });
+
+  afterEach(() => {
+    _resetAutoUpdaterForTests();
+  });
+
+  /** electron-updater hands the install to the native updater, which announces it first. */
+  function announceInstall(): void {
+    mockNativeUpdater._emit("before-quit-for-update");
+  }
+
+  it("tells the windows once the native updater announces it, without shutting down", async () => {
+    let installingInsideQuit = false;
+    mockAutoUpdater.quitAndInstall.mockImplementation(() => {
+      announceInstall();
+      installingInsideQuit = isUpdateInstalling();
+    });
+    await checkForUpdatesManual();
+
+    expect(installingInsideQuit).toBe(true);
+    expect(isUpdateInstalling()).toBe(true);
+    expect(
+      mockNativeUpdater.on.mock.calls.filter(([event]) => event === "before-quit-for-update"),
+    ).toHaveLength(1);
+  });
+
+  it("is not installing after Later", async () => {
+    _setAutoUpdaterTestHooks({ showMessageBox: async () => ({ response: 1 }) });
+    await checkForUpdatesManual();
+    expect(getUpdaterUiState()).toBe("ready-to-install");
+    expect(mockAutoUpdater.quitAndInstall).not.toHaveBeenCalled();
+    expect(isUpdateInstalling()).toBe(false);
+  });
+
+  it("goes back to hiding windows when quitAndInstall throws, and can try again", async () => {
+    mockAutoUpdater.quitAndInstall.mockImplementationOnce(() => {
+      announceInstall();
+      throw new Error("install boom");
+    });
+    await checkForUpdatesManual();
+    expect(isUpdateInstalling()).toBe(false);
+    expect(getUpdaterUiState()).toBe("ready-to-install");
+
+    mockAutoUpdater.quitAndInstall.mockImplementationOnce(announceInstall);
+    await checkForUpdatesManual();
+    expect(mockAutoUpdater.quitAndInstall).toHaveBeenCalledTimes(2);
+    expect(isUpdateInstalling()).toBe(true);
+  });
+
+  it("goes back to hiding windows when an update error follows, and can try again", async () => {
+    mockAutoUpdater.quitAndInstall.mockImplementation(announceInstall);
+    await checkForUpdatesManual();
+    mockAutoUpdater._emit("error", new Error("could not swap the app"));
+    expect(isUpdateInstalling()).toBe(false);
+    expect(getUpdaterUiState()).toBe("ready-to-install");
+
+    await checkForUpdatesManual();
+    expect(mockAutoUpdater.quitAndInstall).toHaveBeenCalledTimes(2);
+    expect(isUpdateInstalling()).toBe(true);
+  });
+});
+
+describe("update deadlines", () => {
+  const CHECK_LIMIT_MS = 60_000;
+  const STALL_LIMIT_MS = 120_000;
+  /** Titles of every dialog the user got, in order. */
+  let dialogs: string[] = [];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    mockAutoUpdater._clearListeners();
+    mockAutoUpdater.checkForUpdates.mockReset();
+    mockAutoUpdater.netSession.closeAllConnections.mockReset().mockResolvedValue(undefined);
+    vi.mocked(isUpdateSessionDismissed).mockReturnValue(false);
+    vi.mocked(isDarwin).mockReturnValue(false);
+    vi.mocked(isWin32).mockReturnValue(true);
+    _resetAutoUpdaterForTests();
+    dialogs = [];
+    _setAutoUpdaterTestHooks({
+      showMessageBox: async (options) => {
+        dialogs.push(options.message);
+        return { response: 1 };
+      },
+      openExternal: mockOpenExternal,
+    });
+  });
+
+  afterEach(() => {
+    _resetAutoUpdaterForTests();
+    vi.useRealTimers();
+  });
+
+  /** A request electron-updater keeps until the test settles it. */
+  function pendingCheck(): PromiseWithResolvers<unknown> {
+    const request = Promise.withResolvers<unknown>();
+    mockAutoUpdater.checkForUpdates.mockReturnValueOnce(request.promise);
+    return request;
+  }
+
+  /** An available update whose download runs until the test settles it. */
+  function pendingDownload(): {
+    download: PromiseWithResolvers<string[]>;
+    cancel: ReturnType<typeof vi.fn>;
+  } {
+    const download = Promise.withResolvers<string[]>();
+    const cancel = vi.fn();
+    mockAutoUpdater.checkForUpdates.mockResolvedValueOnce({
+      isUpdateAvailable: true,
+      updateInfo: { version: "2.0.0" },
+      downloadPromise: download.promise,
+      cancellationToken: { cancel },
+    });
+    return { download, cancel };
+  }
+
+  function progress(percent: number): void {
+    mockAutoUpdater._emit("download-progress", { percent, transferred: percent, total: 100 });
+  }
+
+  async function backgroundCheck(): Promise<void> {
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(5_000);
+  }
+
+  it("ends a check that never settles with one message and a usable menu item", async () => {
+    pendingCheck();
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(CHECK_LIMIT_MS - 1);
+    expect(dialogs).toEqual(["Checking for Updates…"]);
+    expect(getUpdaterMenuPresentation().enabled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await manual;
+    expect(dialogs).toEqual(["Checking for Updates…", "The update check timed out"]);
+    expect(getUpdaterMenuPresentation()).toEqual({ label: "Check for Updates…", enabled: true });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("starts no second check while the old request is pending, and ignores its late result", async () => {
+    const old = pendingCheck();
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(CHECK_LIMIT_MS);
+    await manual;
+    // A result built from now on must not start a download nobody is told about.
+    expect(mockAutoUpdater.autoDownload).toBe(false);
+
+    dialogs = [];
+    await checkForUpdatesManual();
+    expect(dialogs.at(-1)).toBe("Still waiting for the last update request");
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    dialogs = [];
+    mockAutoUpdater._emit("update-available", { version: "2.0.0" });
+    old.resolve({
+      isUpdateAvailable: true,
+      updateInfo: { version: "2.0.0" },
+      downloadPromise: null,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dialogs).toEqual([]);
+    expect(getUpdaterUiState()).toBe("idle");
+
+    mockAutoUpdater.checkForUpdates.mockResolvedValueOnce({
+      isUpdateAvailable: false,
+      updateInfo: { version: "1.0.0" },
+      downloadPromise: null,
+    });
+    await checkForUpdatesManual();
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    expect(mockAutoUpdater.autoDownload).toBe(true);
+    expect(dialogs.at(-1)).toBe("GogMeet is up to date (v1.0.0)");
+  });
+
+  it("reports a timed-out check once although closing its connection makes it fail", async () => {
+    const old = pendingCheck();
+    mockAutoUpdater.netSession.closeAllConnections.mockImplementation(async () => {
+      mockAutoUpdater._emit("error", new Error("net::ERR_ABORTED"));
+      old.reject(new Error("net::ERR_ABORTED"));
+    });
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(CHECK_LIMIT_MS);
+    await manual;
+    expect(dialogs).toEqual(["Checking for Updates…", "The update check timed out"]);
+    expect(getUpdaterUiState()).toBe("idle");
+  });
+
+  it("frees the menu without a message when the user already closed the checking window", async () => {
+    pendingCheck();
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(isUpdateSessionDismissed).mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(CHECK_LIMIT_MS);
+    await manual;
+    expect(dialogs).toEqual(["Checking for Updates…"]);
+    expect(getUpdaterMenuPresentation()).toEqual({ label: "Check for Updates…", enabled: true });
+  });
+
+  it("cancels a download that stalls halfway and reports it once", async () => {
+    const { download, cancel } = pendingDownload();
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(STALL_LIMIT_MS - 1);
+    progress(50);
+    await vi.advanceTimersByTimeAsync(STALL_LIMIT_MS - 1);
+    expect(cancel).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await manual;
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(dialogs).toEqual([
+      "Checking for Updates…",
+      "Downloading v2.0.0…",
+      "The update download stalled",
+    ]);
+    expect(getUpdaterMenuPresentation()).toEqual({ label: "Check for Updates…", enabled: true });
+
+    // The cancelled download still holds the library until it settles.
+    await checkForUpdatesManual();
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+    mockAutoUpdater._emit("update-downloaded", { version: "2.0.0" });
+    download.reject(new Error("cancelled"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getUpdaterUiState()).toBe("idle");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("lets a slow download that keeps moving run to completion", async () => {
+    const { download, cancel } = pendingDownload();
+    const manual = checkForUpdatesManual();
+    for (let percent = 1; percent <= 60; percent += 1) {
+      await vi.advanceTimersByTimeAsync(STALL_LIMIT_MS - 1);
+      progress(percent);
+    }
+    mockAutoUpdater._emit("update-downloaded", { version: "2.0.0" });
+    // Handing the file to the installer is no longer a matter of received bytes.
+    await vi.advanceTimersByTimeAsync(STALL_LIMIT_MS);
+    download.resolve(["/tmp/update.exe"]);
+    await manual;
+    expect(cancel).not.toHaveBeenCalled();
+    expect(dialogs.at(-1)).toBe("Version 2.0.0 is ready to install");
+    expect(getUpdaterUiState()).toBe("ready-to-install");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives up on a background check quietly and leaves room for a manual one", async () => {
+    const old = pendingCheck();
+    mockAutoUpdater.netSession.closeAllConnections.mockImplementation(async () => {
+      old.reject(new Error("net::ERR_ABORTED"));
+    });
+    await backgroundCheck();
+    await vi.advanceTimersByTimeAsync(CHECK_LIMIT_MS);
+    expect(dialogs).toEqual([]);
+    expect(getUpdaterMenuPresentation()).toEqual({ label: "Check for Updates…", enabled: true });
+
+    mockAutoUpdater.checkForUpdates.mockResolvedValueOnce({
+      isUpdateAvailable: false,
+      updateInfo: { version: "1.0.0" },
+      downloadPromise: null,
+    });
+    await checkForUpdatesManual();
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    expect(dialogs.at(-1)).toBe("GogMeet is up to date (v1.0.0)");
+  });
+
+  it("cancels a stalled background download quietly", async () => {
+    const { cancel } = pendingDownload();
+    await backgroundCheck();
+    await vi.advanceTimersByTimeAsync(STALL_LIMIT_MS);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(dialogs).toEqual([]);
+    expect(getUpdaterUiState()).toBe("idle");
+  });
+
+  it("follows a background download from the menu instead of checking again", async () => {
+    const { download } = pendingDownload();
+    await backgroundCheck();
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dialogs).toEqual(["Downloading v2.0.0…"]);
+    expect(getUpdaterMenuPresentation()).toEqual({ label: "Downloading Update…", enabled: false });
+
+    mockAutoUpdater._emit("update-downloaded", { version: "2.0.0" });
+    download.resolve(["/tmp/update.exe"]);
+    await manual;
+    expect(dialogs.at(-1)).toBe("Version 2.0.0 is ready to install");
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops its timers when the app quits", async () => {
+    const { app } = await import("electron");
+    pendingCheck();
+    await backgroundCheck();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    const beforeQuit = vi.mocked(app.on).mock.calls.find(
+      ([event]) => event.As<string>() === "before-quit",
+    )?.[1] as (() => void) | undefined;
+    beforeQuit?.();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("update schedule", () => {
+  const SECOND_MS = 1_000;
+  const HOUR_MS = 3_600 * SECOND_MS;
+  const DAY_MS = 24 * HOUR_MS;
+  const FIRST_CHECK_MS = 5 * SECOND_MS;
+  /** The app compares the clock this often, so a missed slot is noticed within it. */
+  const TICK_MS = HOUR_MS / 4;
+  const upToDate = {
+    isUpdateAvailable: false,
+    updateInfo: { version: "1.0.0" },
+    downloadPromise: null,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    mockAutoUpdater._clearListeners();
+    mockAutoUpdater.checkForUpdates.mockReset().mockResolvedValue(upToDate);
+    mockExecFile.mockReset();
+    vi.mocked(isUpdateSessionDismissed).mockReturnValue(false);
+    vi.mocked(isDarwin).mockReturnValue(false);
+    vi.mocked(isWin32).mockReturnValue(true);
+    _resetAutoUpdaterForTests();
+    _setAutoUpdaterTestHooks({
+      showMessageBox: mockShowMessageBox,
+      openExternal: mockOpenExternal,
+    });
+    mockShowMessageBox.mockReset().mockResolvedValue({ response: 1 });
+  });
+
+  afterEach(() => {
+    delete process.env["PORTABLE_EXECUTABLE_DIR"];
+    _resetAutoUpdaterForTests();
+    vi.useRealTimers();
+  });
+
+  it("checks shortly after launch and then once a day", async () => {
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS - 1);
+    expect(mockAutoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    for (const day of [1, 2, 3]) {
+      await vi.advanceTimersByTimeAsync(DAY_MS - 1);
+      expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(day);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(day + 1);
+    }
+    expect(mockShowMessageBox).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed check after an hour, not sooner, and only logs it", async () => {
+    const lines = captureLog();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      mockAutoUpdater.checkForUpdates.mockImplementationOnce(async () => {
+        const offline = new Error("net::ERR_INTERNET_DISCONNECTED");
+        mockAutoUpdater._emit("error", offline);
+        throw offline;
+      });
+    }
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS);
+    await vi.advanceTimersByTimeAsync(HOUR_MS - 1);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(HOUR_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+
+    // The third one worked, so the daily interval is back.
+    await vi.advanceTimersByTimeAsync(DAY_MS - 1);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+    const failure = 'error=Error message="net::ERR_INTERNET_DISCONNECTED"';
+    const count = "failures=2 durationMs=7200000";
+    expect(lines).toEqual([
+      "[info] (updater) configured part=full",
+      `[warn] (updater) update-failed ${failure}`,
+      `[warn] (updater) background-check-failed ${failure}`,
+      `[info] (updater) update-failure-ended ${failure} ${count}`,
+      `[info] (updater) background-check-failure-ended ${failure} ${count}`,
+    ]);
+    expect(mockShowMessageBox).not.toHaveBeenCalled();
+  });
+
+  it("retries sooner when the background download fails", async () => {
+    mockAutoUpdater.checkForUpdates.mockImplementationOnce(async () => ({
+      isUpdateAvailable: true,
+      updateInfo: { version: "2.0.0" },
+      downloadPromise: Promise.reject(new Error("connection lost")),
+    }));
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS + HOUR_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks once after a long sleep, however many slots were missed", async () => {
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS);
+    vi.setSystemTime(Date.now() + 10 * DAY_MS);
+    await vi.advanceTimersByTimeAsync(TICK_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(DAY_MS - TICK_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(TICK_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not wait longer than a day after the clock was set back", async () => {
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS);
+    vi.setSystemTime(Date.now() - 300 * DAY_MS);
+    await vi.advanceTimersByTimeAsync(DAY_MS + TICK_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips its slot while an update is downloading or ready", async () => {
+    const download = Promise.withResolvers<string[]>();
+    mockAutoUpdater.checkForUpdates.mockResolvedValueOnce({
+      isUpdateAvailable: true,
+      updateInfo: { version: "2.0.0" },
+      downloadPromise: download.promise,
+    });
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS);
+    for (let minute = 0; minute < 25 * 60; minute += 1) {
+      await vi.advanceTimersByTimeAsync(60 * SECOND_MS);
+      mockAutoUpdater._emit("download-progress", { percent: 1, transferred: 1, total: 100 });
+    }
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+    mockAutoUpdater._emit("update-downloaded", { version: "2.0.0" });
+    download.resolve(["/tmp/update.exe"]);
+    await vi.advanceTimersByTimeAsync(3 * DAY_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(getUpdaterUiState()).toBe("ready-to-install");
+    expect(mockShowMessageBox).not.toHaveBeenCalled();
+  });
+
+  it("skips its slot while a manual session is open, then catches up", async () => {
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS);
+    const answer = Promise.withResolvers<{ response: number }>();
+    // The first dialog says "checking"; the result dialog stays open until it is answered.
+    mockShowMessageBox.mockResolvedValueOnce({ response: -1 }).mockReturnValueOnce(answer.promise);
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(2 * DAY_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+
+    answer.resolve({ response: 1 });
+    await manual;
+    await vi.advanceTimersByTimeAsync(HOUR_MS);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+  });
+
+  it("sends one request when the schedule and the menu ask at the same moment", async () => {
+    const request = Promise.withResolvers<unknown>();
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS + DAY_MS - 1);
+    mockAutoUpdater.checkForUpdates.mockReturnValueOnce(request.promise);
+    await vi.advanceTimersByTimeAsync(1);
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+    request.resolve(upToDate);
+    await manual;
+    expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses timers that do not keep the app alive", async () => {
+    const setTimer = vi.spyOn(globalThis, "setTimeout");
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS + DAY_MS);
+    expect(setTimer.mock.results.length).toBeGreaterThan(2);
+    expect(setTimer.mock.results.map(({ value }) => value.hasRef())).not.toContain(true);
+    setTimer.mockRestore();
+  });
+
+  it("makes no background request in a portable build", async () => {
+    process.env["PORTABLE_EXECUTABLE_DIR"] = "C:\\portable";
+    initAutoUpdater();
+    await vi.advanceTimersByTimeAsync(3 * DAY_MS);
+    expect(mockAutoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  describe("code signature", () => {
+    type ExecCallback = (error: Error | null, result?: { stdout: string; stderr: string }) => void;
+    const developerId = {
+      stdout: "",
+      stderr: "Authority=Developer ID Application: Example Org (TEAMID)\n",
+    };
+
+    beforeEach(() => {
+      vi.mocked(isDarwin).mockReturnValue(true);
+      vi.mocked(isWin32).mockReturnValue(false);
+    });
+
+    /** Answer the next codesign run with a result or a failure. */
+    function nextCodesign(answer: { stdout: string; stderr: string } | Error): void {
+      mockExecFile.mockImplementationOnce(
+        (_bin: string, _args: string[], _options: object, done: ExecCallback) => {
+          if (answer instanceof Error) done(answer);
+          else done(null, answer);
+        },
+      );
+    }
+
+    it.each([
+      ["a timeout", { killed: true, signal: "SIGTERM", code: null }],
+      ["a launch error", { code: "EAGAIN" }],
+    ])("asks again after %s instead of taking the app for unsigned", async (_name, details) => {
+      nextCodesign(Object.assign(new Error("codesign gave no answer"), details));
+      const lines = captureLog();
+      initAutoUpdater();
+      await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS);
+      expect(lines[0]).toMatch(
+        /^\[warn\] \(updater\) codesign-failed (signal=SIGTERM error=Error|error=Error code=EAGAIN) /,
+      );
+      expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+      expect(getInstallModeForTests()).toBe("feed-only");
+      expect(mockAutoUpdater.autoDownload).toBe(false);
+
+      nextCodesign({ stdout: "", stderr: "" });
+      nextCodesign(developerId);
+      await vi.advanceTimersByTimeAsync(HOUR_MS);
+      expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+      expect(getInstallModeForTests()).toBe("full");
+      expect(mockAutoUpdater.autoDownload).toBe(true);
+      expect(mockAutoUpdater.autoInstallOnAppQuit).toBe(true);
+      expect(mockAutoUpdater.on.mock.calls.filter(([event]) => event === "error")).toHaveLength(1);
+
+      // Now the answer is definite.
+      await vi.advanceTimersByTimeAsync(DAY_MS);
+      expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(3);
+      expect(mockExecFile).toHaveBeenCalledTimes(3);
+    });
+
+    it("keeps a definite answer when a slower probe ends without one", async () => {
+      const answers: ExecCallback[] = [];
+      mockExecFile.mockImplementation(
+        (_bin: string, _args: string[], _options: object, done: ExecCallback) => {
+          answers.push(done);
+        },
+      );
+      initAutoUpdater();
+      await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS);
+      const manual = checkForUpdatesManual();
+      await vi.advanceTimersByTimeAsync(0);
+      answers[1]!(null, { stdout: "", stderr: "" });
+      await vi.advanceTimersByTimeAsync(0);
+      answers[2]!(null, developerId);
+      await manual;
+      expect(getInstallModeForTests()).toBe("full");
+
+      answers[0]!(Object.assign(new Error("timed out"), { killed: true, code: null }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getInstallModeForTests()).toBe("full");
+      expect(mockAutoUpdater.autoDownload).toBe(true);
+    });
+
+    it("asks again when only the signing identity could not be read", async () => {
+      nextCodesign({ stdout: "", stderr: "" });
+      nextCodesign(Object.assign(new Error("timed out"), { killed: true, code: null }));
+      expect(await getUpdateInstallPolicy()).toEqual({ kind: "feed-only", unconfirmed: true });
+      nextCodesign({ stdout: "", stderr: "" });
+      nextCodesign(developerId);
+      expect(await getUpdateInstallPolicy()).toEqual({ kind: "full" });
+    });
+
+    it.each([
+      ["an unsigned app", [Object.assign(new Error("not signed at all"), { code: 1 })]],
+      ["an ad-hoc signature", [{ stdout: "", stderr: "" }, { stdout: "", stderr: "Signature=adhoc\n" }]],
+    ])("keeps the definite answer for %s", async (_name, answers) => {
+      for (const answer of answers) nextCodesign(answer);
+      initAutoUpdater();
+      await vi.advanceTimersByTimeAsync(FIRST_CHECK_MS + DAY_MS);
+      expect(mockAutoUpdater.checkForUpdates).toHaveBeenCalledTimes(2);
+      expect(mockExecFile).toHaveBeenCalledTimes(answers.length);
+      expect(getInstallModeForTests()).toBe("feed-only");
+      expect(mockAutoUpdater.autoDownload).toBe(false);
+    });
   });
 });

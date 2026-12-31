@@ -1,12 +1,12 @@
 import { autoUpdater } from "electron-updater";
 import type { UpdateCheckResult } from "electron-updater";
-import { app, shell } from "electron";
+import { app, autoUpdater as nativeUpdater, shell } from "electron";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
-import log from "electron-log";
 
 import { isDarwin, isWin32 } from "../platform/os.js";
+import { loggableVersion, updaterLog } from "../utils/log.js";
 import { getPackageInfo } from "../utils/packageInfo.js";
 import {
   beginUpdateDialogSession,
@@ -15,14 +15,45 @@ import {
   type UpdateDialogOptions,
   type UpdateDialogResult,
 } from "../windows/update-window.js";
+import { setUpdateInstalling } from "../windows/update-install.js";
 
 const execFileAsync = promisify(execFile);
 
 const BACKGROUND_CHECK_DELAY_MS = 5000;
+const BACKGROUND_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
+/** Wait after a background check that failed or had to be skipped. */
+const BACKGROUND_RETRY_INTERVAL_MS = 60 * 60_000;
+/** How often the wall clock is compared with the next background check. */
+const CLOCK_CHECK_INTERVAL_MS = 15 * 60_000;
+/** electron-updater's own timeout has no effect on Electron's network stack. */
+const CHECK_TIMEOUT_MS = 60_000;
+/** How long a download may go without receiving any bytes. */
+const DOWNLOAD_STALL_MS = 120_000;
 const CODESIGN_TIMEOUT_MS = 5000;
 const CODESIGN_BIN = "/usr/bin/codesign";
 /** Canonical Releases URL — pinned host/path; package.json may only confirm the same repo. */
 export const CANONICAL_RELEASES_URL = "https://github.com/iWorkforces/GogMeet/releases";
+
+/**
+ * What electron-updater reports beyond its events, found by the words it uses. Its lines quote
+ * links, paths, certificates and server answers, so only our word for one reaches the log.
+ */
+export const LIBRARY_REPORTS = [
+  ["differential-download-failed", "Cannot download differentially"],
+  ["checksum-mismatch", "sha512 checksum mismatch"],
+  ["signature-wrong", "Sign verification failed"],
+  ["signature-not-checked", "Ignoring signature validation"],
+  ["installer-not-started", "Cannot run installer"],
+  ["installing-on-quit", "Auto install update on quit"],
+] as const;
+
+function reportFromLibrary(level: "info" | "warn" | "error"): (message: unknown) => void {
+  return (message) => {
+    const text = String(message);
+    const report = LIBRARY_REPORTS.find(([, words]) => text.includes(words));
+    if (report) updaterLog[level]("library-report", { reason: report[0] });
+  };
+}
 
 export type UpdaterAvailability = { kind: "ready" } | { kind: "portable" } | { kind: "unpackaged" };
 
@@ -30,7 +61,8 @@ export type UpdaterAvailability = { kind: "ready" } | { kind: "portable" } | { k
 export type UpdateInstallPolicy =
   | { kind: "disabled-unpackaged" }
   | { kind: "disabled-portable" }
-  | { kind: "feed-only" }
+  /** `unconfirmed`: codesign gave no answer, so the next check asks it again. */
+  | { kind: "feed-only"; unconfirmed?: true }
   | { kind: "full" };
 
 export type UpdaterUiState = "idle" | "checking" | "downloading" | "ready-to-install" | "error";
@@ -39,6 +71,24 @@ export interface UpdaterMenuPresentation {
   readonly label: string;
   readonly enabled: boolean;
 }
+
+/** A wait this module ended itself; the user is shown its message. */
+class UpdateWaitError extends Error {}
+
+/** One download of a new version, from its start until it settles or is given up. */
+interface UpdateDownload {
+  readonly version: string;
+  readonly done: Promise<unknown>;
+  readonly giveUp: () => void;
+}
+
+interface UpdateCheck {
+  readonly result: UpdateCheckResult | null;
+  /** The download this check started, if any. */
+  readonly download: UpdateDownload | null;
+}
+
+type TimerName = "background" | "check" | "download";
 
 /** True when this process is the electron-builder portable build (K26). */
 export function isPortableInstall(): boolean {
@@ -67,8 +117,12 @@ export function getUpdaterAvailability(): UpdaterAvailability {
 }
 
 let uiState: UpdaterUiState = "idle";
+/** False until the install policy is definite; every check asks for it until then. */
 let configured = false;
+let listenersWired = false;
 let backgroundScheduled = false;
+/** Wall-clock time of the next background check. */
+let nextBackgroundCheckAt = 0;
 /** Install capability applied at configure (`full` vs `feed-only`). */
 let installMode: "full" | "feed-only" = "full";
 /** True while a user-initiated check should surface dialogs. */
@@ -82,12 +136,17 @@ let userErrorDialogShown = false;
 /** Version string from last successful download (for Restart dialog). */
 let readyVersion: string | null = null;
 /** Single-flight electron-updater check promise (manual + background). */
-let checkInFlight: Promise<UpdateCheckResult | null> | null = null;
+let checkInFlight: Promise<UpdateCheck> | null = null;
+/** A request this module stopped waiting for while electron-updater still holds it. */
+let abandonedRequest: Promise<unknown> | null = null;
+let activeDownload: UpdateDownload | null = null;
+const timers = new Map<TimerName, NodeJS.Timeout>();
+let quitting = false;
 /**
  * macOS install eligibility cache:
  * - true: Developer ID Application (auto-install eligible)
  * - false: unsigned / ad-hoc / other (feed-only)
- * - null: not probed
+ * - null: not probed, or codesign gave no answer
  */
 let macInstallEligibleCache: boolean | null = null;
 /** Optional listener so tray can rebuild “Checking…” labels. */
@@ -162,7 +221,7 @@ function notifyUiListener(): void {
   try {
     uiStateListener?.();
   } catch (err: unknown) {
-    log.error("[auto-updater] uiStateListener failed:", err);
+    updaterLog.error("menu-update-failed", { error: err });
   }
 }
 
@@ -205,17 +264,17 @@ async function openReleasesPage(): Promise<void> {
       parsed.hostname !== "github.com" ||
       !parsed.pathname.startsWith("/iWorkforces/GogMeet")
     ) {
-      log.error("[auto-updater] Refusing to open non-canonical releases URL");
+      updaterLog.error("releases-page-refused");
       return;
     }
   } catch {
-    log.error("[auto-updater] Refusing to open invalid releases URL");
+    updaterLog.error("releases-page-refused");
     return;
   }
   try {
     await openExternalImpl(url);
   } catch (err: unknown) {
-    log.error("[auto-updater] openExternal failed:", err);
+    updaterLog.error("releases-page-failed", { error: err });
   }
 }
 
@@ -274,7 +333,7 @@ async function showCheckingDialog(): Promise<void> {
       phase: "checking",
     });
   } catch (err: unknown) {
-    log.error("[auto-updater] checking dialog failed:", err);
+    updaterLog.error("dialog-failed", { error: err });
     dialogOpen = false;
     notifyUiListener();
   }
@@ -310,11 +369,19 @@ export function parseMacDeveloperIdFromCodesignDvv(stderrOrStdout: string): bool
   return /Authority=Developer ID Application:/i.test(stderrOrStdout);
 }
 
+/** codesign ran and exited by itself, so its verdict counts. A timeout or failed launch has none. */
+function isCodesignAnswer(err: unknown): boolean {
+  const answered = typeof (err as { code?: unknown }).code === "number";
+  if (!answered) updaterLog.failing("codesign", { error: err });
+  return answered;
+}
+
 /**
  * Probe whether this macOS install is eligible for Squirrel auto-install
- * (Developer ID Application). Cached for the process lifetime.
+ * (Developer ID Application). A definite answer is cached for the process
+ * lifetime; null means codesign gave none and the next call asks again.
  */
-export async function isMacInstallEligible(): Promise<boolean> {
+export async function isMacInstallEligible(): Promise<boolean | null> {
   if (!isDarwin()) {
     return false;
   }
@@ -331,7 +398,8 @@ export async function isMacInstallEligible(): Promise<boolean> {
     await execFileAsync(CODESIGN_BIN, ["--verify", "--verbose=0", target], {
       timeout: CODESIGN_TIMEOUT_MS,
     });
-  } catch {
+  } catch (err: unknown) {
+    if (!isCodesignAnswer(err)) return null;
     macInstallEligibleCache = false;
     return false;
   }
@@ -344,11 +412,12 @@ export async function isMacInstallEligible(): Promise<boolean> {
     });
     detail = `${stderr ?? ""}\n${stdout ?? ""}`;
   } catch (err: unknown) {
+    if (!isCodesignAnswer(err)) return null;
     const e = err as { stderr?: string | Buffer; stdout?: string | Buffer };
     detail = `${e.stderr?.toString() ?? ""}\n${e.stdout?.toString() ?? ""}`;
   }
   macInstallEligibleCache = parseMacDeveloperIdFromCodesignDvv(detail);
-  log.info(`[auto-updater] macOS install eligible (Developer ID): ${macInstallEligibleCache}`);
+  updaterLog.working("codesign");
   return macInstallEligibleCache;
 }
 
@@ -365,7 +434,8 @@ export async function getUpdateInstallPolicy(): Promise<UpdateInstallPolicy> {
   }
   if (isDarwin()) {
     const eligible = await isMacInstallEligible();
-    return eligible ? { kind: "full" } : { kind: "feed-only" };
+    if (eligible) return { kind: "full" };
+    return eligible === null ? { kind: "feed-only", unconfirmed: true } : { kind: "feed-only" };
   }
   // Windows packaged non-portable: full NSIS path (sha512 always; Authenticode
   // when publisherName is present in app-update.yml from a signed build).
@@ -388,10 +458,15 @@ function applyWindowsSignaturePolicy(): void {
       ) => Promise<string | null>;
     };
     nsis.verifyUpdateCodeSignature = async () => null;
-    log.info("[auto-updater] Windows signature verify skipped (GOGMEET_UNSIGNED=1)");
+    updaterLog.info("signature-check-off");
   } catch (err: unknown) {
-    log.warn("[auto-updater] Could not override Windows signature verify:", err);
+    updaterLog.warn("signature-check-still-on", { error: err });
   }
+}
+
+/** Say what happened when this module gave up itself, and `fallback` for any other failure. */
+function userFailureMessage(err: unknown, fallback: string): string {
+  return err instanceof UpdateWaitError ? err.message : fallback;
 }
 
 async function showUserErrorDialog(message: string, detail: string): Promise<void> {
@@ -405,46 +480,48 @@ async function showUserErrorDialog(message: string, detail: string): Promise<voi
 
 function wireEventListeners(): void {
   autoUpdater.on("checking-for-update", () => {
-    log.info("[auto-updater] Checking for update…");
     if (userSessionActive) {
       setUiState("checking");
     }
   });
 
   autoUpdater.on("update-available", (info) => {
-    log.info(`[auto-updater] Update available: v${info.version}`);
-    if (userSessionActive && installMode === "full") {
+    updaterLog.info("update-available", { version: loggableVersion(info.version) });
+    if (userSessionActive && installMode === "full" && !abandonedRequest) {
       setUiState("downloading");
     }
   });
 
   autoUpdater.on("update-not-available", (info) => {
-    log.info(`[auto-updater] No update (latest feed v${info.version})`);
+    updaterLog.info("no-update", { version: loggableVersion(info.version) });
   });
 
-  autoUpdater.on("download-progress", (progress) => {
+  autoUpdater.on("download-progress", () => {
+    restartStallTimer();
     if (userSessionActive && installMode === "full" && uiState !== "downloading") {
       setUiState("downloading");
     }
-    log.debug?.(
-      `[auto-updater] Download ${Math.round(progress.percent)}% (${progress.transferred}/${progress.total})`,
-    );
   });
 
   autoUpdater.on("update-downloaded", (info) => {
-    log.info(`[auto-updater] Update downloaded: v${info.version}`);
-    if (installMode !== "full") {
-      // Should not download in feed-only; never arm install-on-quit UI.
-      log.info("[auto-updater] Ignoring download for feed-only install policy");
-      return;
-    }
+    updaterLog.info("update-downloaded", { version: loggableVersion(info.version) });
+    // Should not download in feed-only; never arm install-on-quit UI.
+    if (installMode !== "full") return;
+    if (abandonedRequest) return;
+    // Everything is here; handing it to the installer needs no network.
+    stopTimer("download");
     readyVersion = info.version;
     setUiState("ready-to-install");
     // Manual path presents after downloadPromise; background stays quiet (label only).
   });
 
+  // Fires before the native updater closes the windows; electron-updater does not pass it on.
+  nativeUpdater.on("before-quit-for-update", () => setUpdateInstalling(true));
+
   autoUpdater.on("error", (err) => {
-    log.error("[auto-updater] Update error:", err);
+    updaterLog.failing("update", { error: err });
+    setUpdateInstalling(false);
+    if (abandonedRequest) return;
     if (userSessionActive) {
       const msg =
         uiState === "downloading" ? "Couldn’t download the update" : "Couldn’t check for updates";
@@ -472,38 +549,133 @@ async function ensureConfigured(): Promise<boolean> {
   }
 
   const policy = await getUpdateInstallPolicy();
+  // A concurrent check may have got its definite answer meanwhile.
+  if (configured) return true;
   if (policy.kind !== "full" && policy.kind !== "feed-only") {
     return false;
   }
 
   installMode = policy.kind === "full" ? "full" : "feed-only";
-  autoUpdater.logger = log;
-  autoUpdater.autoDownload = installMode === "full";
+  applyAutoDownload();
   autoUpdater.autoInstallOnAppQuit = installMode === "full";
-  applyWindowsSignaturePolicy();
-  wireEventListeners();
-  configured = true;
-  log.info(
-    `[auto-updater] Configured installMode=${installMode} autoDownload=${autoUpdater.autoDownload}`,
-  );
+  if (!listenersWired) {
+    listenersWired = true;
+    autoUpdater.logger = {
+      info: reportFromLibrary("info"),
+      warn: reportFromLibrary("warn"),
+      error: reportFromLibrary("error"),
+    };
+    applyWindowsSignaturePolicy();
+    wireEventListeners();
+  }
+  configured = policy.kind === "full" || !policy.unconfirmed;
+  updaterLog.info("configured", { part: installMode });
   return true;
 }
 
-/** Single-flight check shared by background and manual paths. */
-function runCheckForUpdates(): Promise<UpdateCheckResult | null> {
+/** (Re)start one of this module's timers. None of them keeps the app alive or outlives a quit. */
+function startTimer(name: TimerName, delayMs: number, onElapsed: () => void): void {
+  stopTimer(name);
+  if (quitting) return;
+  const timer = setTimeout(() => {
+    timers.delete(name);
+    onElapsed();
+  }, delayMs);
+  timer.unref();
+  timers.set(name, timer);
+}
+
+function stopTimer(name: TimerName): void {
+  clearTimeout(timers.get(name));
+  timers.delete(name);
+}
+
+function stopAllTimers(): void {
+  for (const name of [...timers.keys()]) stopTimer(name);
+}
+
+/** electron-updater reads this when a check returns; an abandoned check must not start a download. */
+function applyAutoDownload(): void {
+  autoUpdater.autoDownload = installMode === "full" && !abandonedRequest;
+}
+
+/**
+ * Stop waiting for a request electron-updater cannot cancel. It hands that request to every new
+ * caller until it settles, so no check starts before then and nothing it still delivers counts.
+ * Closing the connections settles a stuck request at once over HTTP/2, which GitHub speaks. An
+ * HTTP/1.1 peer that stays silent (some proxies) can hold it until that peer or the OS hangs up.
+ */
+function abandonRequest(request: Promise<unknown>): void {
+  abandonedRequest = request;
+  applyAutoDownload();
+  void request
+    .then(
+      () => updaterLog.info("abandoned-request-ended"),
+      (err: unknown) => updaterLog.info("abandoned-request-ended", { error: err }),
+    )
+    .finally(() => {
+      abandonedRequest = null;
+      applyAutoDownload();
+    });
+  autoUpdater.netSession.closeAllConnections().catch((err: unknown) => {
+    updaterLog.error("connections-not-closed", { error: err });
+  });
+}
+
+/** Give the running download another full period to receive its next bytes. */
+function restartStallTimer(): void {
+  if (activeDownload) startTimer("download", DOWNLOAD_STALL_MS, activeDownload.giveUp);
+}
+
+/** Watch a download from start to end, whether or not a dialog is following it. */
+function trackDownload(result: UpdateCheckResult | null): UpdateDownload | null {
+  const request = result?.downloadPromise;
+  if (!request) return null;
+  const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+  request.then(resolve, reject);
+  const download: UpdateDownload = {
+    version: result.updateInfo.version,
+    done: promise.finally(() => {
+      stopTimer("download");
+      activeDownload = null;
+    }),
+    giveUp: () => {
+      updaterLog.error("download-stalled");
+      abandonRequest(request);
+      result.cancellationToken?.cancel();
+      reject(new UpdateWaitError("The update download stalled"));
+    },
+  };
+  download.done.then(
+    () => updaterLog.working("download"),
+    (err: unknown) => updaterLog.failing("download", { error: err }),
+  );
+  activeDownload = download;
+  restartStallTimer();
+  return download;
+}
+
+/** Single-flight check with a deadline, shared by background and manual paths. */
+function runCheckForUpdates(): Promise<UpdateCheck> {
   if (checkInFlight) {
-    log.info("[auto-updater] checkForUpdates already in flight — joining");
     return checkInFlight;
   }
-  checkInFlight = autoUpdater
-    .checkForUpdates()
-    .catch((err: unknown) => {
-      // Re-throw after clearing so waiters see failure; error event also fires.
-      throw err;
-    })
+  if (abandonedRequest) {
+    return Promise.reject(new UpdateWaitError("Still waiting for the last update request"));
+  }
+  const { promise, resolve, reject } = Promise.withResolvers<UpdateCheckResult | null>();
+  const request = autoUpdater.checkForUpdates();
+  request.then(resolve, reject);
+  startTimer("check", CHECK_TIMEOUT_MS, () => {
+    abandonRequest(request);
+    reject(new UpdateWaitError("The update check timed out"));
+  });
+  checkInFlight = promise
+    .then((result) => ({ result, download: trackDownload(result) }))
     .finally(() => {
+      stopTimer("check");
       checkInFlight = null;
-    }) as Promise<UpdateCheckResult | null>;
+    });
   return checkInFlight;
 }
 
@@ -530,11 +702,12 @@ async function presentReadyToInstallDialog(version: string): Promise<void> {
   );
   userSessionActive = false;
   if (response === 0) {
-    log.info("[auto-updater] User chose Restart Now");
+    updaterLog.info("restart-chosen");
     try {
       autoUpdater.quitAndInstall(false, true);
     } catch (err: unknown) {
-      log.error("[auto-updater] quitAndInstall failed:", err);
+      updaterLog.error("install-failed", { error: err });
+      setUpdateInstalling(false);
       setUiState("error");
       const r = await showInfoDialog(
         "Couldn’t install the update",
@@ -547,14 +720,102 @@ async function presentReadyToInstallDialog(version: string): Promise<void> {
       setUiState("ready-to-install");
     }
   } else {
-    log.info("[auto-updater] User chose Later — will install on quit");
+    updaterLog.info("restart-postponed");
     setUiState("ready-to-install");
   }
 }
 
+/** Show a running download to the user and offer the install once it is done. */
+async function followDownload(download: UpdateDownload): Promise<void> {
+  setUiState("downloading");
+  // Refresh the open dialog so the aurora keeps playing while we download.
+  if (!isUpdateSessionDismissed()) {
+    await showMessageBoxImpl({
+      type: "info",
+      title: "GogMeet Updates",
+      message: `Downloading v${download.version}…`,
+      detail: "GogMeet will notify you when the update is ready to install.",
+      buttons: [],
+      phase: "checking",
+    });
+    dialogOpen = true;
+    notifyUiListener();
+  }
+  try {
+    await download.done;
+    // The event may lag behind the download; the feed version is the same one.
+    readyVersion ??= download.version;
+    setUiState("ready-to-install");
+    // After a dismissal the tray item re-offers the install.
+    if (isUpdateSessionDismissed()) {
+      dialogOpen = false;
+    } else {
+      await presentReadyToInstallDialog(readyVersion);
+    }
+  } catch (err: unknown) {
+    await showUserErrorDialog(
+      userFailureMessage(err, "Couldn’t download the update"),
+      "Check your network connection and try again. Details are in the log.",
+    );
+  } finally {
+    // Always clear user session ownership when leaving the download branch.
+    userSessionActive = false;
+  }
+}
+
+/** True while a check would disturb the user, a download or an update that is already here. */
+function isBackgroundCheckBlocked(): boolean {
+  const blocked =
+    manualGate ||
+    userSessionActive ||
+    dialogOpen ||
+    activeDownload !== null ||
+    uiState === "ready-to-install";
+  if (blocked) updaterLog.info("background-check-skipped");
+  return blocked;
+}
+
+/** Check without any dialog. False means the next one should not wait a whole day. */
+async function runBackgroundCheck(): Promise<boolean> {
+  if (isBackgroundCheckBlocked()) return false;
+  try {
+    if (!(await ensureConfigured()) || isBackgroundCheckBlocked()) return false;
+    const { download } = await runCheckForUpdates();
+    await download?.done;
+    updaterLog.working("update");
+    updaterLog.working("background-check");
+    return configured;
+  } catch (err: unknown) {
+    updaterLog.failing("background-check", { error: err });
+    return false;
+  }
+}
+
+function checkAndReschedule(): void {
+  void runBackgroundCheck().then((done) => {
+    nextBackgroundCheckAt =
+      Date.now() + (done ? BACKGROUND_CHECK_INTERVAL_MS : BACKGROUND_RETRY_INTERVAL_MS);
+    waitForNextCheck();
+  });
+}
+
+/**
+ * Timers may stand still while the machine sleeps, so compare the wall clock in short steps. A
+ * slot missed asleep, or several of them, then leads to one check soon after waking.
+ */
+function waitForNextCheck(): void {
+  // A clock that was set back must not postpone the check beyond one interval.
+  const now = Date.now();
+  nextBackgroundCheckAt = Math.min(nextBackgroundCheckAt, now + BACKGROUND_CHECK_INTERVAL_MS);
+  startTimer("background", Math.min(nextBackgroundCheckAt - now, CLOCK_CHECK_INTERVAL_MS), () => {
+    if (Date.now() >= nextBackgroundCheckAt) checkAndReschedule();
+    else waitForNextCheck();
+  });
+}
+
 /**
  * Initialize electron-updater for packaged non-portable installs.
- * Background check is quiet (log only). Manual checks use checkForUpdatesManual().
+ * Background checks are quiet (log only) and repeat daily. Manual checks use checkForUpdatesManual().
  */
 export function initAutoUpdater(): void {
   if (!app.isPackaged) {
@@ -562,7 +823,7 @@ export function initAutoUpdater(): void {
   }
 
   if (isPortableInstall()) {
-    log.info("[auto-updater] Portable install — updates disabled");
+    updaterLog.info("updates-disabled", { reason: "portable" });
     return;
   }
 
@@ -570,27 +831,13 @@ export function initAutoUpdater(): void {
     return;
   }
   backgroundScheduled = true;
+  app.on("before-quit", () => {
+    quitting = true;
+    stopAllTimers();
+  });
 
   // Quiet startup check — short delay so init is not blocked
-  setTimeout(() => {
-    void (async () => {
-      if (manualGate || userSessionActive || dialogOpen) {
-        log.info("[auto-updater] Skipping background check (manual session active)");
-        return;
-      }
-      if (!(await ensureConfigured())) {
-        return;
-      }
-      if (manualGate || userSessionActive || dialogOpen) {
-        return;
-      }
-      try {
-        await runCheckForUpdates();
-      } catch (err: unknown) {
-        log.error("[auto-updater] background checkForUpdates failed:", err);
-      }
-    })();
-  }, BACKGROUND_CHECK_DELAY_MS);
+  startTimer("background", BACKGROUND_CHECK_DELAY_MS, checkAndReschedule);
 }
 
 /**
@@ -642,6 +889,13 @@ export async function checkForUpdatesManual(): Promise<void> {
       return;
     }
 
+    if (activeDownload) {
+      userSessionActive = true;
+      userErrorDialogShown = false;
+      await followDownload(activeDownload);
+      return;
+    }
+
     if (uiState === "checking" || uiState === "downloading") {
       return;
     }
@@ -664,7 +918,7 @@ export async function checkForUpdatesManual(): Promise<void> {
           setUiState("idle");
           return;
         }
-        const result = await runCheckForUpdates();
+        const { result } = await runCheckForUpdates();
         if (isUpdateSessionDismissed()) {
           dialogOpen = false;
           setUiState("idle");
@@ -686,9 +940,9 @@ export async function checkForUpdatesManual(): Promise<void> {
           setUiState("idle");
         }
       } catch (err: unknown) {
-        log.error("[auto-updater] manual check failed (feed-only):", err);
+        updaterLog.error("manual-check-failed", { error: err });
         await showUserErrorDialog(
-          "Couldn’t check for updates",
+          userFailureMessage(err, "Couldn’t check for updates"),
           "Check your network connection and try again. Details are in the log.",
         );
       } finally {
@@ -704,7 +958,7 @@ export async function checkForUpdatesManual(): Promise<void> {
         setUiState("idle");
         return;
       }
-      const result = await runCheckForUpdates();
+      const { result, download } = await runCheckForUpdates();
       if (isUpdateSessionDismissed()) {
         dialogOpen = false;
         setUiState("idle");
@@ -722,57 +976,8 @@ export async function checkForUpdatesManual(): Promise<void> {
         return;
       }
 
-      if (result.downloadPromise) {
-        setUiState("downloading");
-        // Refresh the open dialog so the aurora keeps playing while we download.
-        if (!isUpdateSessionDismissed()) {
-          await showMessageBoxImpl({
-            type: "info",
-            title: "GogMeet Updates",
-            message: `Downloading v${result.updateInfo.version}…`,
-            detail: "GogMeet will notify you when the update is ready to install.",
-            buttons: [],
-            phase: "checking",
-          });
-          dialogOpen = true;
-          notifyUiListener();
-        }
-        try {
-          await result.downloadPromise;
-          // Terminal guarantee: present dialog if download finished and we still own the session.
-          if (!isUpdateSessionDismissed()) {
-            if (readyVersion) {
-              setUiState("ready-to-install");
-              await presentReadyToInstallDialog(readyVersion);
-            } else {
-              // Event may have lagged — use feed version as display only; still require readyVersion for quitAndInstall safety
-              const version = result.updateInfo.version;
-              readyVersion = version;
-              setUiState("ready-to-install");
-              await presentReadyToInstallDialog(version);
-            }
-          } else {
-            // User dismissed progress UI; keep ready-to-install for tray re-offer when download finished.
-            if (readyVersion || result.updateInfo.version) {
-              if (!readyVersion) {
-                readyVersion = result.updateInfo.version;
-              }
-              setUiState("ready-to-install");
-            } else {
-              setUiState("idle");
-            }
-            dialogOpen = false;
-          }
-        } catch (err: unknown) {
-          log.error("[auto-updater] download failed:", err);
-          await showUserErrorDialog(
-            "Couldn’t download the update",
-            "Check your network connection and try again. Details are in the log.",
-          );
-        } finally {
-          // Always clear user session ownership when leaving the download branch.
-          userSessionActive = false;
-        }
+      if (download) {
+        await followDownload(download);
         return;
       }
 
@@ -788,9 +993,9 @@ export async function checkForUpdatesManual(): Promise<void> {
       }
       setUiState("idle");
     } catch (err: unknown) {
-      log.error("[auto-updater] manual checkForUpdates failed:", err);
+      updaterLog.error("manual-check-failed", { error: err });
       await showUserErrorDialog(
-        "Couldn’t check for updates",
+        userFailureMessage(err, "Couldn’t check for updates"),
         "Check your network connection and try again. Details are in the log.",
       );
     } finally {
@@ -811,6 +1016,7 @@ export async function checkForUpdatesManual(): Promise<void> {
 export function _resetAutoUpdaterForTests(): void {
   uiState = "idle";
   configured = false;
+  listenersWired = false;
   backgroundScheduled = false;
   installMode = "full";
   userSessionActive = false;
@@ -819,9 +1025,14 @@ export function _resetAutoUpdaterForTests(): void {
   userErrorDialogShown = false;
   readyVersion = null;
   checkInFlight = null;
+  abandonedRequest = null;
+  activeDownload = null;
+  stopAllTimers();
+  quitting = false;
   macInstallEligibleCache = null;
   uiStateListener = null;
   showMessageBoxImpl = (options) => presentUpdateDialog(options);
   openExternalImpl = (url) => shell.openExternal(url);
   macInstallEligibleProbe = null;
+  setUpdateInstalling(false);
 }
