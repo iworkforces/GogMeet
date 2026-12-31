@@ -1,6 +1,7 @@
 import { app, type BrowserWindow, session } from "electron";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { windowLog } from "./log.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -28,9 +29,9 @@ export function getPreloadPath(): string {
  * In prod: loads the built HTML file from the renderer directory.
  *
  * @param win - The BrowserWindow to load content into
- * @param page - The page name without extension (e.g. "index", "settings", "alert")
+ * @param page - The page name without extension
  */
-export function loadWindowContent(win: BrowserWindow, page: string): void {
+export function loadWindowContent(win: BrowserWindow, page: "index" | "settings" | "alert"): void {
   setupCspHeaders();
   win.webContents.on("will-navigate", (event) => {
     event.preventDefault();
@@ -48,10 +49,33 @@ export function loadWindowContent(win: BrowserWindow, page: string): void {
     : () => win.loadFile(path.join(__dirname, "..", "renderer", `${page}.html`));
 
   load().catch((error: unknown) => {
-    console.error("[browser-window] Failed to load content:", error);
+    windowLog.error("page-load-failed", { part: page, error });
   });
 }
 
+/** Chromium's code for a cancelled navigation, which leaves the page as it was. */
+const ERR_ABORTED = -3;
+
+/**
+ * Call `onLost` when the page inside `win` can no longer be used, because its renderer died or
+ * its document failed to load. Electron still reports a failed page as ready, so callers must
+ * discard the window. Logs the reason only.
+ */
+export function onPageLost(
+  win: BrowserWindow,
+  page: "settings" | "alert" | "about",
+  onLost: () => void,
+): void {
+  win.webContents.on("render-process-gone", (_event, { reason }) => {
+    windowLog.error("page-lost", { part: page, reason });
+    onLost();
+  });
+  win.webContents.on("did-fail-load", (_event, errorCode, _description, _url, isMainFrame) => {
+    if (!isMainFrame || errorCode === ERR_ABORTED) return;
+    windowLog.error("page-load-failed", { part: page, status: errorCode });
+    onLost();
+  });
+}
 type CSPSource = `'self'` | `'unsafe-inline'` | `'none'` | `data:` | `ws://localhost:*`;
 type CSPDirectiveName =
   | "default-src"

@@ -40,6 +40,7 @@ vi.mock("electron", () => ({
 }));
 
 import type { BrowserWindow } from "electron";
+import { captureLog } from "../helpers/main-log.js";
 import {
   SECURE_WEB_PREFERENCES,
   getPreloadPath,
@@ -184,24 +185,24 @@ describe("loadWindowContent", () => {
     expect(mockLoadURL).not.toHaveBeenCalled();
   });
 
-  it("swallows load errors and logs them via console.error", async () => {
-    const error = new Error("boom");
-    mockLoadURL.mockRejectedValueOnce(error);
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const win = makeWindow();
-      // Must not throw synchronously.
-      expect(() => loadWindowContent(win, "index")).not.toThrow();
-      // Allow the rejected promise + .catch handler to run.
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(errSpy).toHaveBeenCalledWith(
-        "[browser-window] Failed to load content:",
-        error,
-      );
-    } finally {
-      errSpy.mockRestore();
-    }
+  it("swallows load errors and logs them without the address", async () => {
+    mockLoadURL.mockRejectedValueOnce(
+      Object.assign(new Error("ERR_FAILED (-2) loading 'http://localhost:5173/index.html'"), {
+        code: "ERR_FAILED",
+        errno: -2,
+        url: "http://localhost:5173/index.html",
+      }),
+    );
+    const lines = captureLog();
+    const win = makeWindow();
+    // Must not throw synchronously.
+    expect(() => loadWindowContent(win, "index")).not.toThrow();
+    // Allow the rejected promise + .catch handler to run.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lines).toEqual([
+      "[error] (window) page-load-failed part=index error=Error code=ERR_FAILED message=[redacted]",
+    ]);
   });
 });
 
