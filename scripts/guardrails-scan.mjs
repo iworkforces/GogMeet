@@ -41,6 +41,45 @@ function walk(dir, acc = []) {
   return acc;
 }
 
+/** The only file that may call `send` on a renderer: `typedSend` lives there. */
+const RAW_SEND_ALLOW = "src/main/ipc-handlers/shared.ts";
+
+/** How a file gives `webContents` or `event.sender` another name. */
+const WEB_CONTENTS_ALIASES = [
+  // const page = win.webContents;   this.page = event.sender;
+  /([\w$]+)\s*=(?!>)[^=;{}]*\b(?:webContents|sender)\b(?=\s*!?\s*(?:;|$|\?\?|\|\||:|as\b))/g,
+  // const { webContents: page } = win;
+  /\b(?:webContents|sender)\s*:\s*([\w$]+)(?=\s*[,}=])/g,
+  // (page: Electron.WebContents)
+  /([\w$]+)\??\s*:\s*(?:Electron\.)?WebContents\b/g,
+];
+
+/** Turns comments into spaces and keeps the line breaks, so offsets still give line numbers. */
+function blankComments(text) {
+  return text.replace(/(?<=^|\s)(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g, (comment) =>
+    comment.replace(/[^\n]/g, " "),
+  );
+}
+
+/**
+ * Line numbers of `send(` calls on webContents, a sender or an alias of either.
+ * Reads the whole text: an alias and its send, or a wrapped call, sit on different lines.
+ */
+function rawSendLines(text) {
+  if (!/\bsend\s*\(/.test(text)) return [];
+  const code = blankComments(text);
+  const receivers = new Set(["webContents", "sender"]);
+  for (const alias of WEB_CONTENTS_ALIASES) {
+    for (const match of code.matchAll(alias)) receivers.add(match[1].replaceAll("$", "\\$"));
+  }
+  const send = new RegExp(
+    `(?<![\\w$])(?:${[...receivers].join("|")})\\s*[!?]?\\.\\s*send\\s*\\(`,
+    "g",
+  );
+  const lines = [...code.matchAll(send)].map((m) => code.slice(0, m.index).split("\n").length);
+  return [...new Set(lines)];
+}
+
 function scanFile(filePath, patterns) {
   const text = readFileSync(filePath, "utf8");
   const lines = text.split(/\r?\n/);
@@ -66,6 +105,17 @@ function scanFile(filePath, patterns) {
           message: rule.message,
         });
       }
+    }
+  }
+  if (pathRel.startsWith("src/main/") && pathRel !== RAW_SEND_ALLOW) {
+    for (const line of rawSendLines(text)) {
+      findings.push({
+        rule: "G7-raw-webContents-send",
+        file: pathRel,
+        line,
+        text: lines[line - 1].trim().slice(0, 160),
+        message: "Use typedSend from ipc-handlers/shared — not raw webContents.send",
+      });
     }
   }
 }
@@ -164,6 +214,14 @@ const rules = [
     message: "Removed AppGraph global composition/rebinding seam must not return",
     fileFilter: (f) => f.startsWith("src/"),
   },
+  {
+    id: "G15-unlogged-warning",
+    pattern: /(?<![\w$])console\s*\??\.\s*(?:warn|error)\b|["']electron-log(?:\/[^"']*)?["']/,
+    skipComments: true,
+    message: "Production builds drop console calls — use a scoped logger from utils/log.ts",
+    fileFilter: (f) => f.startsWith("src/main/"),
+    excludeFile: (f) => f === "src/main/utils/log.ts",
+  },
 ];
 
 function runScan() {
@@ -194,8 +252,16 @@ function selfTest() {
     { id: "G14-app-graph-global-seams", line: "rebindMeetingOpenerDefaults" },
     { id: "G14-app-graph-global-seams", line: "bindJoinMeeting" },
     { id: "G14-app-graph-global-seams", line: "rebindJoinMeetingDefaults" },
+    { id: "G15-unlogged-warning", line: 'console.warn("[tray] no icon");' },
+    { id: "G15-unlogged-warning", line: "promise.catch(console.error);" },
+    { id: "G15-unlogged-warning", line: 'import log from "electron-log";' },
   ];
-  const negativeSamples = ["skipBinding", "bindWindowsThemeBackground"];
+  const negativeSamples = [
+    { id: "G14-app-graph-global-seams", line: "skipBinding" },
+    { id: "G14-app-graph-global-seams", line: "bindWindowsThemeBackground" },
+    { id: "G15-unlogged-warning", line: 'console.debug("[watch] stderr:", text);' },
+    { id: "G15-unlogged-warning", line: 'mainLog.error("tray-icon-missing");' },
+  ];
   let ok = true;
   for (const s of samples) {
     const rule = rules.find((r) => r.id === s.id);
@@ -204,13 +270,38 @@ function selfTest() {
       ok = false;
     }
   }
-  const appGraphSeamRule = rules.find((r) => r.id === "G14-app-graph-global-seams");
-  if (appGraphSeamRule) {
-    for (const line of negativeSamples) {
-      if (appGraphSeamRule.pattern.test(line)) {
-        console.error(`[guardrails:self-test] rule ${appGraphSeamRule.id} matched negative sample`);
-        ok = false;
-      }
+  for (const s of negativeSamples) {
+    if (rules.find((r) => r.id === s.id)?.pattern.test(s.line)) {
+      console.error(`[guardrails:self-test] rule ${s.id} matched negative sample`);
+      ok = false;
+    }
+  }
+  const rawSends = [
+    "win.webContents.send(channel);",
+    "win?.webContents?.send(channel);",
+    "event.sender.send(channel);",
+    "const page = win.webContents;\npage.send(channel);",
+    "const { webContents: page } = win;\npage.send(channel);",
+    "function push(page: Electron.WebContents) {\n  page.send(channel);\n}",
+  ];
+  const otherSends = [
+    "child.send(message);",
+    "mailSender.send(mail);",
+    "win.webContents.sendInputEvent(input);",
+    "typedSend(win.webContents, channel, payload);",
+    "// win.webContents.send(channel)",
+    "child.send(message); // not event.sender.send(message)",
+  ];
+  for (const source of rawSends) {
+    if (rawSendLines(source).length !== 1) {
+      console.error(`[guardrails:self-test] raw send not found: ${source}`);
+      ok = false;
+    }
+  }
+  for (const source of otherSends) {
+    if (rawSendLines(source).length !== 0) {
+      console.error(`[guardrails:self-test] unrelated line taken for a raw send: ${source}`);
+      ok = false;
     }
   }
   // Allowlist must include shell-meeting-opener
