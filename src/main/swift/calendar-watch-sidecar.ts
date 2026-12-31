@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 
 import { BINARY_PATH } from "./binary-cache.js";
 import { ensureBinary } from "./binary-manager.js";
+import { swiftLog } from "../utils/log.js";
+import { SWIFT_EXIT_CODES } from "./event-validator.js";
 
 const DEBOUNCE_MS = 2000;
 const MAX_RETRIES = 5;
@@ -36,6 +38,8 @@ let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
 let stdoutBuffer = "";
 let retryCount = 0;
 let stopped = false;
+/** The helper reported no calendar access. Only a revive starts it again. */
+let denied = false;
 let onChangeCallback: (() => void) | null = null;
 /** Bytes retained from the current child's stdout (reset on each spawn/stop). */
 let stdoutBytes = 0;
@@ -47,7 +51,7 @@ let stderrSuppressed = false;
 function scheduleRestart(): void {
   if (stopped) return;
   if (retryCount >= MAX_RETRIES) {
-    console.error(
+    console.log(
       `[calendar-watch-sidecar] Giving up after ${MAX_RETRIES} restart attempts — cooldown ${GIVE_UP_COOLDOWN_MS}ms`,
     );
     if (cooldownTimer !== null) clearTimeout(cooldownTimer);
@@ -63,7 +67,7 @@ function scheduleRestart(): void {
   }
   const delay = Math.min(1000 * 2 ** retryCount, BACKOFF_MAX_MS);
   retryCount++;
-  console.warn(
+  console.log(
     `[calendar-watch-sidecar] Restarting in ${delay}ms (attempt ${retryCount}/${MAX_RETRIES})`,
   );
   if (restartTimer !== null) clearTimeout(restartTimer);
@@ -83,30 +87,29 @@ function resetStreamCounters(): void {
   stderrSuppressed = false;
 }
 
+function kill(proc: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
+  try {
+    proc.kill(signal);
+  } catch (err) {
+    swiftLog.warn("watch-kill-failed", { signal, error: err });
+  }
+}
+
 /**
- * SIGTERM the current child and arm the existing 5s SIGKILL grace.
- * Used for stdout overflow — recovery is the normal exit/restart budget
- * (never recompile-on-overflow).
+ * stdout overflow: stop retaining the stream, SIGTERM the current child and arm the existing
+ * 5s SIGKILL grace. Recovery is the normal exit/restart budget (never recompile-on-overflow).
  */
-function terminateCurrentChild(reason: string): void {
+function terminateOverflowingChild(): void {
+  stdoutOverflowed = true;
+  stdoutBuffer = "";
   const proc = child;
   if (proc === null) return;
-  console.error(`[calendar-watch-sidecar] ${reason}`);
-  try {
-    proc.kill("SIGTERM");
-  } catch (err) {
-    console.warn("[calendar-watch-sidecar] SIGTERM failed:", err);
-  }
+  swiftLog.error("watch-stdout-overflow");
+  kill(proc, "SIGTERM");
   if (killTimer !== null) clearTimeout(killTimer);
   killTimer = setTimeout(() => {
     killTimer = null;
-    if (proc.exitCode === null && proc.signalCode === null) {
-      try {
-        proc.kill("SIGKILL");
-      } catch (err) {
-        console.warn("[calendar-watch-sidecar] SIGKILL failed:", err);
-      }
-    }
+    if (proc.exitCode === null && proc.signalCode === null) kill(proc, "SIGKILL");
   }, KILL_GRACE_MS);
   killTimer.unref?.();
 }
@@ -116,11 +119,7 @@ function handleStdoutChunk(chunk: Buffer): void {
 
   const remaining = WATCH_SIDECAR_STDOUT_LIMIT_BYTES - stdoutBytes;
   if (remaining <= 0) {
-    stdoutOverflowed = true;
-    stdoutBuffer = "";
-    terminateCurrentChild(
-      "stdout overflow — stopped retaining stream; terminating child (no recompile)",
-    );
+    terminateOverflowingChild();
     return;
   }
 
@@ -132,11 +131,7 @@ function handleStdoutChunk(chunk: Buffer): void {
     stdoutBuffer += data.toString("utf-8");
     // Parse any complete lines already retained at the ceiling.
     parseStdoutLines();
-    stdoutOverflowed = true;
-    stdoutBuffer = "";
-    terminateCurrentChild(
-      "stdout overflow — stopped retaining stream; terminating child (no recompile)",
-    );
+    terminateOverflowingChild();
     return;
   }
 
@@ -157,7 +152,7 @@ function parseStdoutLines(): void {
         try {
           onChangeCallback?.();
         } catch (err) {
-          console.error("[calendar-watch-sidecar] onChange callback threw:", err);
+          swiftLog.error("watch-callback-failed", { error: err });
         }
       }, DEBOUNCE_MS);
     }
@@ -171,7 +166,7 @@ function handleStderrChunk(chunk: Buffer): void {
   const remaining = WATCH_SIDECAR_STDERR_LIMIT_BYTES - stderrBytes;
   if (remaining <= 0) {
     stderrSuppressed = true;
-    console.warn("[calendar-watch-sidecar] stderr suppressed after byte ceiling (no restart)");
+    swiftLog.warn("watch-stderr-suppressed");
     return;
   }
 
@@ -181,17 +176,18 @@ function handleStderrChunk(chunk: Buffer): void {
     stderrBytes += data.byteLength;
     const text = data.toString("utf-8").trim();
     if (text.length > 0) {
-      console.warn("[calendar-watch-sidecar] stderr:", text);
+      console.debug("[calendar-watch-sidecar] stderr:", text);
     }
     stderrSuppressed = true;
-    console.warn("[calendar-watch-sidecar] stderr suppressed after byte ceiling (no restart)");
+    swiftLog.warn("watch-stderr-suppressed");
     return;
   }
 
   stderrBytes += data.byteLength;
   const text = data.toString("utf-8").trim();
+  // The text may quote anything, so production builds do not keep it.
   if (text.length > 0) {
-    console.warn("[calendar-watch-sidecar] stderr:", text);
+    console.debug("[calendar-watch-sidecar] stderr:", text);
   }
 }
 
@@ -205,7 +201,7 @@ function spawnChild(): void {
       stdio: ["pipe", "pipe", "pipe"],
     });
   } catch (err) {
-    console.error("[calendar-watch-sidecar] Failed to spawn:", err);
+    swiftLog.failing("watch", { error: err });
     scheduleRestart();
     return;
   }
@@ -213,12 +209,47 @@ function spawnChild(): void {
   child = proc;
   resetStreamCounters();
 
+  // The first of `exit` and `error` ends this child; both fire on many spawn failures.
+  // After a stop it is no longer ours, and another child may already run.
+  const release = (): boolean => {
+    if (child !== proc) return false;
+    child = null;
+    // A child that did not survive long enough must not reset the retry budget.
+    if (stableTimer !== null) {
+      clearTimeout(stableTimer);
+      stableTimer = null;
+    }
+    return true;
+  };
+
+  // Before the streams: a child that never started may have none, but still reports why.
+  proc.on("error", (err: Error) => {
+    swiftLog.failing("watch", { error: err });
+    if (release()) scheduleRestart();
+  });
+
+  proc.on("exit", (code, signal) => {
+    if (!release()) {
+      if (stopped) console.log("[calendar-watch-sidecar] Process exited during shutdown");
+      return;
+    }
+    if (code === SWIFT_EXIT_CODES.PERMISSION_DENIED) {
+      denied = true;
+      swiftLog.failing("watch", { reason: "permission-denied", exitCode: code });
+      return;
+    }
+    // Also after a clean exit: the helper is meant to run until it is stopped.
+    swiftLog.failing("watch", { exitCode: code, signal });
+    scheduleRestart();
+  });
+
   // Arm the stability timer: if the child stays alive for STABLE_RUNTIME_MS,
   // reset retryCount so a later isolated crash gets a fresh retry budget.
   if (stableTimer !== null) clearTimeout(stableTimer);
   stableTimer = setTimeout(() => {
     stableTimer = null;
     retryCount = 0;
+    swiftLog.working("watch");
   }, STABLE_RUNTIME_MS);
   stableTimer.unref?.();
 
@@ -230,46 +261,6 @@ function spawnChild(): void {
     handleStderrChunk(chunk);
   });
 
-  // At most one scheduleRestart per child lifetime (error and exit both fire on
-  // many spawn failures — double-counting would exhaust MAX_RETRIES prematurely).
-  let restartScheduledForChild = false;
-  const scheduleRestartOnce = (): void => {
-    if (restartScheduledForChild || stopped) return;
-    restartScheduledForChild = true;
-    scheduleRestart();
-  };
-
-  proc.on("error", (err: Error) => {
-    console.error("[calendar-watch-sidecar] Process error:", err.message);
-    if (child === proc) child = null;
-    // Cancel any pending stability reset; a failed-spawn / error child must
-    // not later reset retryCount as if it had run stably.
-    if (stableTimer !== null) {
-      clearTimeout(stableTimer);
-      stableTimer = null;
-    }
-    scheduleRestartOnce();
-  });
-
-  proc.on("exit", (code, signal) => {
-    if (child === proc) child = null;
-    // Cancel any pending stability reset; the child did not survive long enough.
-    if (stableTimer !== null) {
-      clearTimeout(stableTimer);
-      stableTimer = null;
-    }
-    if (stopped) {
-      console.log("[calendar-watch-sidecar] Process exited during shutdown");
-      return;
-    }
-    if (code === 0) {
-      console.warn("[calendar-watch-sidecar] Process exited cleanly (code 0) — restarting");
-    } else {
-      console.error(`[calendar-watch-sidecar] Process exited with code=${code} signal=${signal}`);
-    }
-    scheduleRestartOnce();
-  });
-
   console.log("[calendar-watch-sidecar] Spawned Swift --watch process");
 }
 
@@ -277,13 +268,14 @@ function spawnChild(): void {
  * Start the long-running Swift `--watch` sidecar that emits `CHANGED` lines on
  * stdout when macOS Calendar data mutates. Debounces 2s before invoking
  * `onChange`. Crash-recovers with exponential backoff (1s, 2s, 4s, 8s, 16s,
- * capped at 30s) up to 5 attempts. Idempotent — calling while running is a
- * no-op.
+ * capped at 30s) up to 5 attempts. When calendar access is denied it stops
+ * until a revive. Idempotent — calling while running is a no-op.
  */
 export function startWatchSidecar(onChange: () => void): void {
   if (child !== null || restartTimer !== null || cooldownTimer !== null) return;
 
   stopped = false;
+  denied = false;
   retryCount = 0;
   onChangeCallback = onChange;
 
@@ -291,8 +283,8 @@ export function startWatchSidecar(onChange: () => void): void {
 }
 
 /**
- * Revive a sidecar that gave up or was stopped after a long idle period
- * (e.g. resume from sleep / permission grant). Safe when already running.
+ * Revive a sidecar that gave up or was denied access (e.g. resume from sleep).
+ * Safe when already running.
  */
 export function reviveWatchSidecar(): void {
   if (stopped) return;
@@ -302,9 +294,15 @@ export function reviveWatchSidecar(): void {
     clearTimeout(cooldownTimer);
     cooldownTimer = null;
   }
+  denied = false;
   retryCount = 0;
   console.log("[calendar-watch-sidecar] Revive requested — restarting");
   ensureThenSpawn();
+}
+
+/** Call when calendar access is known to be granted: starts a sidecar that was denied it. */
+export function reviveDeniedWatchSidecar(): void {
+  if (denied) reviveWatchSidecar();
 }
 
 function ensureThenSpawn(): void {
@@ -315,10 +313,7 @@ function ensureThenSpawn(): void {
       spawnChild();
     })
     .catch((err: unknown) => {
-      console.error(
-        "[calendar-watch-sidecar] ensureBinary failed:",
-        err instanceof Error ? err.message : err,
-      );
+      swiftLog.failing("watch", { error: err });
       // Treat ensureBinary failure as a transient failure: schedule a backoff
       // restart so the watcher can recover instead of remaining inert with
       // domain-level started=true but no underlying process. The restart path
@@ -334,6 +329,7 @@ function ensureThenSpawn(): void {
  */
 export function stopWatchSidecar(): void {
   stopped = true;
+  denied = false;
   onChangeCallback = null;
 
   if (debounceTimer !== null) {
@@ -364,20 +360,10 @@ export function stopWatchSidecar(): void {
   const proc = child;
   if (proc !== null) {
     child = null;
-    try {
-      proc.kill("SIGTERM");
-    } catch (err) {
-      console.warn("[calendar-watch-sidecar] SIGTERM failed:", err);
-    }
+    kill(proc, "SIGTERM");
     killTimer = setTimeout(() => {
       killTimer = null;
-      if (proc.exitCode === null && proc.signalCode === null) {
-        try {
-          proc.kill("SIGKILL");
-        } catch (err) {
-          console.warn("[calendar-watch-sidecar] SIGKILL failed:", err);
-        }
-      }
+      if (proc.exitCode === null && proc.signalCode === null) kill(proc, "SIGKILL");
     }, KILL_GRACE_MS);
     // Don't keep the event loop alive solely for the kill grace timer.
     killTimer.unref?.();

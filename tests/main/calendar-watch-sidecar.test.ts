@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
+import { captureLog } from "../helpers/main-log.js";
 
 const { spawnMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -386,7 +387,6 @@ describe("calendar-watch-sidecar", () => {
       spawnMock.mockImplementation(() => {
         throw new Error("spawn fail");
       });
-      const err = vi.spyOn(console, "error").mockImplementation(() => {});
       const log = vi.spyOn(console, "log").mockImplementation(() => {});
       mod.startWatchSidecar(() => {});
       await vi.advanceTimersByTimeAsync(0);
@@ -399,7 +399,6 @@ describe("calendar-watch-sidecar", () => {
       expect(log).toHaveBeenCalledWith(expect.stringContaining("Cooldown elapsed"));
       expect(spawnMock.mock.calls.length).toBeGreaterThan(6);
       mod.stopWatchSidecar();
-      err.mockRestore();
       log.mockRestore();
     });
 
@@ -410,7 +409,6 @@ describe("calendar-watch-sidecar", () => {
       spawnMock.mockImplementation(() => {
         throw new Error("spawn fail");
       });
-      const err = vi.spyOn(console, "error").mockImplementation(() => {});
       const log = vi.spyOn(console, "log").mockImplementation(() => {});
       mod.startWatchSidecar(() => {});
       await vi.advanceTimersByTimeAsync(0);
@@ -428,7 +426,6 @@ describe("calendar-watch-sidecar", () => {
       );
       expect(spawnMock).toHaveBeenCalled();
       mod.stopWatchSidecar();
-      err.mockRestore();
       log.mockRestore();
     });
 
@@ -437,19 +434,17 @@ describe("calendar-watch-sidecar", () => {
       ensureBinaryMock.mockResolvedValue(undefined);
       const child = makeChild();
       spawnMock.mockReturnValue(child);
-      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const lines = captureLog();
       mod.startWatchSidecar(() => {
         throw new Error("callback boom");
       });
       await vi.advanceTimersByTimeAsync(0);
       child.stdout.emit("data", Buffer.from("CHANGED\n"));
       await vi.advanceTimersByTimeAsync(2000);
-      expect(err).toHaveBeenCalledWith(
-        expect.stringContaining("onChange callback threw"),
-        expect.anything(),
-      );
+      expect(lines).toEqual([
+        "[error] (swift) watch-callback-failed error=Error message=[redacted]",
+      ]);
       mod.stopWatchSidecar();
-      err.mockRestore();
     });
   });
 
@@ -494,8 +489,8 @@ describe("calendar-watch-sidecar", () => {
       const child2 = makeChild();
       spawnMock.mockReturnValueOnce(child2);
 
-      const err = vi.spyOn(console, "error").mockImplementation(() => {});
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lines = captureLog();
+      const overflow = "[error] (swift) watch-stdout-overflow";
       mod.startWatchSidecar(() => {});
       await vi.advanceTimersByTimeAsync(0);
 
@@ -508,16 +503,11 @@ describe("calendar-watch-sidecar", () => {
       // One more byte → overflow.
       child.stdout.emit("data", Buffer.from("X"));
       expect(child.kill).toHaveBeenCalledWith("SIGTERM");
-      const overflowLogs = err.mock.calls.filter((c) =>
-        String(c[0]).includes("stdout overflow"),
-      );
-      expect(overflowLogs.length).toBe(1);
+      expect(lines).toEqual([overflow]);
 
       // Further stdout ignored; no repeated overflow log.
       child.stdout.emit("data", Buffer.alloc(1024, 0x42));
-      expect(
-        err.mock.calls.filter((c) => String(c[0]).includes("stdout overflow")).length,
-      ).toBe(1);
+      expect(lines).toEqual([overflow]);
 
       // SIGKILL escalation if still alive after grace.
       await vi.advanceTimersByTimeAsync(5000);
@@ -534,8 +524,6 @@ describe("calendar-watch-sidecar", () => {
       expect(ensureBinaryMock.mock.calls.length).toBeGreaterThanOrEqual(ensureCallsBeforeExit);
 
       mod.stopWatchSidecar();
-      err.mockRestore();
-      warn.mockRestore();
     });
 
     it("stderr logs through the ceiling once then suppresses without restarting", async () => {
@@ -543,34 +531,29 @@ describe("calendar-watch-sidecar", () => {
       ensureBinaryMock.mockResolvedValue(undefined);
       const child = makeChild();
       spawnMock.mockReturnValue(child);
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "debug").mockImplementation(() => {});
+      const lines = captureLog();
       mod.startWatchSidecar(() => {});
       await vi.advanceTimersByTimeAsync(0);
 
       const limit = mod.WATCH_SIDECAR_STDERR_LIMIT_BYTES;
       child.stderr.emit("data", Buffer.alloc(limit - 1, 0x65));
       child.stderr.emit("data", Buffer.from("e")); // at limit
-      const warnsAtLimit = warn.mock.calls.length;
+      // Its text may quote anything, so the file does not get it.
+      expect(lines).toEqual([]);
 
       // Excess → one suppression notice; no kill/restart.
       child.stderr.emit("data", Buffer.from("EXTRA"));
-      const suppression = warn.mock.calls.filter((c) =>
-        String(c[0]).includes("stderr suppressed"),
-      );
-      expect(suppression.length).toBe(1);
+      expect(lines).toEqual(["[warn] (swift) watch-stderr-suppressed"]);
       expect(child.kill).not.toHaveBeenCalled();
 
       child.stderr.emit("data", Buffer.alloc(4096, 0x66));
-      expect(
-        warn.mock.calls.filter((c) => String(c[0]).includes("stderr suppressed")).length,
-      ).toBe(1);
-      expect(warn.mock.calls.length).toBe(warnsAtLimit + 1); // only the suppression line
+      expect(lines).toHaveLength(1);
 
       // Still single child — no restart from stderr.
       expect(spawnMock).toHaveBeenCalledTimes(1);
 
       mod.stopWatchSidecar();
-      warn.mockRestore();
     });
 
     it("stop during stdout overflow remains idempotent and clears timers", async () => {
@@ -578,7 +561,6 @@ describe("calendar-watch-sidecar", () => {
       ensureBinaryMock.mockResolvedValue(undefined);
       const child = makeChild();
       spawnMock.mockReturnValue(child);
-      const err = vi.spyOn(console, "error").mockImplementation(() => {});
       mod.startWatchSidecar(() => {});
       await vi.advanceTimersByTimeAsync(0);
 
@@ -594,8 +576,203 @@ describe("calendar-watch-sidecar", () => {
       child.kill.mockClear();
       await vi.advanceTimersByTimeAsync(5000);
       expect(child.kill).not.toHaveBeenCalledWith("SIGKILL");
-
-      err.mockRestore();
     });
+  });
+
+  describe("denied calendar access", () => {
+    const HOUR_MS = 60 * 60_000;
+
+    /** Let the next spawned child exit with `code` as soon as its listeners are attached. */
+    function spawnExitingWith(code: number): void {
+      spawnMock.mockImplementation(() => {
+        const child = makeChild();
+        queueMicrotask(() => child.emit("exit", code, null));
+        return child;
+      });
+    }
+
+    it("stops after one launch, with one log line and no timer", async () => {
+      const mod = await loadModule();
+      ensureBinaryMock.mockResolvedValue(undefined);
+      const lines = captureLog();
+      spawnExitingWith(2);
+
+      mod.startWatchSidecar(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(HOUR_MS);
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(lines).toEqual(["[warn] (swift) watch-failed reason=permission-denied exitCode=2"]);
+      mod.stopWatchSidecar();
+    });
+
+    it("logs a helper that crashes all day in two lines", async () => {
+      const mod = await loadModule();
+      ensureBinaryMock.mockResolvedValue(undefined);
+      const lines = captureLog();
+      spawnExitingWith(1);
+      mod.startWatchSidecar(() => {});
+      await vi.advanceTimersByTimeAsync(24 * HOUR_MS);
+      expect(spawnMock.mock.calls.length).toBeGreaterThan(1_000);
+      expect(lines).toEqual(["[warn] (swift) watch-failed exitCode=1"]);
+
+      // Alive for a minute counts as healthy.
+      spawnMock.mockImplementation(() => makeChild());
+      await vi.advanceTimersByTimeAsync(HOUR_MS);
+      expect(lines).toHaveLength(2);
+      expect(lines[1]).toMatch(/^\[info\] \(swift\) watch-failure-ended exitCode=1 failures=\d{4} /);
+      mod.stopWatchSidecar();
+    });
+
+    it("launches once per revive while access is still denied", async () => {
+      const mod = await loadModule();
+      ensureBinaryMock.mockResolvedValue(undefined);
+      spawnExitingWith(2);
+      mod.startWatchSidecar(() => {});
+      await vi.advanceTimersByTimeAsync(HOUR_MS);
+
+      for (const launches of [2, 3]) {
+        mod.reviveWatchSidecar();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(spawnMock).toHaveBeenCalledTimes(launches);
+      }
+
+      mod.stopWatchSidecar();
+    });
+
+    it("watches again after access is granted, with the same callback and all retries", async () => {
+      const mod = await loadModule();
+      ensureBinaryMock.mockResolvedValue(undefined);
+      const onChange = vi.fn();
+      // Three crashes use up part of the retry budget before the refusal.
+      const exits = [1, 1, 1, 2];
+      const children: FakeChild[] = [];
+      spawnMock.mockImplementation(() => {
+        const child = makeChild();
+        children.push(child);
+        const code = exits.shift();
+        if (code !== undefined) queueMicrotask(() => child.emit("exit", code, null));
+        return child;
+      });
+      mod.startWatchSidecar(onChange);
+      await vi.advanceTimersByTimeAsync(HOUR_MS);
+      expect(spawnMock).toHaveBeenCalledTimes(4);
+
+      mod.reviveDeniedWatchSidecar();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawnMock).toHaveBeenCalledTimes(5);
+      children[4]?.stdout.emit("data", Buffer.from("CHANGED\n"));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(onChange).toHaveBeenCalledOnce();
+
+      // A crash now walks the whole ladder: five restarts, then the cooldown.
+      spawnExitingWith(1);
+      children[4]?.emit("exit", 1, null);
+      await vi.advanceTimersByTimeAsync(31_000 + 4 * 60_000);
+      expect(spawnMock).toHaveBeenCalledTimes(10);
+
+      mod.stopWatchSidecar();
+    });
+
+    it("ignores a grant while the watcher runs, waits to restart or is stopped", async () => {
+      const mod = await loadModule();
+      ensureBinaryMock.mockResolvedValue(undefined);
+      const child = makeChild();
+      spawnMock.mockReturnValueOnce(child);
+      mod.startWatchSidecar(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+
+      mod.reviveDeniedWatchSidecar();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+
+      child.emit("exit", 3, null);
+      mod.reviveDeniedWatchSidecar();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+
+      spawnExitingWith(2);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(spawnMock).toHaveBeenCalledTimes(2);
+      mod.stopWatchSidecar();
+      mod.reviveDeniedWatchSidecar();
+      mod.reviveWatchSidecar();
+      await vi.advanceTimersByTimeAsync(HOUR_MS);
+      expect(spawnMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("can be stopped and started again and again without leaving anything behind", async () => {
+      const mod = await loadModule();
+      ensureBinaryMock.mockResolvedValue(undefined);
+      const children: FakeChild[] = [];
+      spawnMock.mockImplementation(() => {
+        const child = makeChild();
+        children.push(child);
+        queueMicrotask(() => child.emit("exit", 2, null));
+        return child;
+      });
+
+      for (let round = 0; round < 3; round += 1) {
+        mod.startWatchSidecar(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        mod.stopWatchSidecar();
+        mod.stopWatchSidecar();
+      }
+
+      expect(children).toHaveLength(3);
+      expect(children.every((child) => child.kill.mock.calls.length === 0)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("does not let the exit of a stopped child park the watcher that replaced it", async () => {
+      const mod = await loadModule();
+      ensureBinaryMock.mockResolvedValue(undefined);
+      const [old, current] = [makeChild(), makeChild()];
+      spawnMock.mockReturnValueOnce(old).mockReturnValueOnce(current);
+      mod.startWatchSidecar(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      mod.stopWatchSidecar();
+      mod.startWatchSidecar(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+
+      old.emit("exit", 2, null);
+      spawnExitingWith(1);
+      current.emit("exit", 1, null);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(spawnMock).toHaveBeenCalledTimes(3);
+      mod.stopWatchSidecar();
+    });
+  });
+
+  describe("a child that never started", () => {
+    it.each(["EMFILE", "ENFILE"])(
+      "restarts once per child when %s leaves it without streams",
+      async (code) => {
+        const mod = await loadModule();
+        ensureBinaryMock.mockResolvedValue(undefined);
+        spawnMock.mockImplementation(() => {
+          // Node returns before it creates the pipes, then reports the error.
+          const child: Partial<FakeChild> = makeChild();
+          delete child.stdout;
+          delete child.stderr;
+          queueMicrotask(() => {
+            child.emit?.("error", Object.assign(new Error(`spawn ${code}`), { code }));
+          });
+          return child;
+        });
+
+        mod.startWatchSidecar(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(spawnMock).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(spawnMock).toHaveBeenCalledTimes(3);
+
+        mod.stopWatchSidecar();
+      },
+    );
   });
 });
