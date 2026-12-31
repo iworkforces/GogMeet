@@ -32,9 +32,16 @@ const HREF_URL_RE = /href\s*=\s*["'](https:\/\/[^"']+)["']/i;
 const BARE_HOST_RE =
   /(?:^|[\s"'<>(])((?:(?:[a-zA-Z0-9-]+\.)*zoom\.us|meet\.google\.com|calendly\.com|teams\.microsoft\.com|teams\.live\.com|(?:[a-zA-Z0-9-]+\.)*webex\.com)\/[^\s"'<>\\]+)/i;
 
-/** Strip common trailing punctuation that is not part of the URL path. */
+const TRAILING_JUNK = ".,;:!?)";
+
+/**
+ * Strip common trailing punctuation that is not part of the URL path.
+ * Walks back from the end: a regex anchored at the end retries every inner run of punctuation.
+ */
 function trimTrailingJunk(url: string): string {
-  return url.replace(/[.,;:!?)]+$/u, "");
+  let end = url.length;
+  while (end > 0 && TRAILING_JUNK.includes(url.charAt(end - 1))) end -= 1;
+  return url.slice(0, end);
 }
 
 function tryCandidate(raw: string): string | undefined {

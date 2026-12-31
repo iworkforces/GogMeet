@@ -3,6 +3,7 @@ import {
   extractMeetingUrl,
   extractMeetingUrlFromText,
 } from "../../src/domain/services/url-extract.js";
+import { LINEAR_PENALTY_LIMIT, largeInputPenalty } from "./linear-growth.js";
 
 describe("extractMeetingUrlFromText", () => {
   it("returns undefined for empty or missing text", () => {
@@ -79,6 +80,30 @@ describe("extractMeetingUrlFromText", () => {
     const url = extractMeetingUrlFromText("See https://meet.google.com/abc-defg-hij.");
     // match may include trailing `.` depending on regex; trimTrailingJunk removes it
     expect(url).toBe("https://meet.google.com/abc-defg-hij");
+  });
+
+  it("strips any mix of trailing punctuation but keeps it inside the link", () => {
+    const link = "https://meet.google.com/abc-defg-hij";
+    for (const junk of [".", ",", ";", ":", "!", "?", ")", ").", "?!).,;:"]) {
+      expect(extractMeetingUrlFromText(`(see ${link}${junk} thanks`)).toBe(link);
+    }
+    expect(extractMeetingUrlFromText("https://zoom.us/j/1?a=(b).c,d.")).toBe(
+      "https://zoom.us/j/1?a=(b).c,d",
+    );
+  });
+
+  it("strips a very long run of trailing punctuation", () => {
+    const link = "https://meet.google.com/abc-defg-hij";
+    expect(extractMeetingUrlFromText(link + ")".repeat(128_000))).toBe(link);
+  });
+
+  it("does work in proportion to the length of the text", () => {
+    // The last letter matters: the run of punctuation is then not at the end of the link.
+    const penalty = largeInputPenalty(
+      (size) => `https://meet.google.com/abc-defg-hij${")".repeat(size)}x`,
+      extractMeetingUrlFromText,
+    );
+    expect(penalty).toBeLessThan(LINEAR_PENALTY_LIMIT);
   });
 });
 
