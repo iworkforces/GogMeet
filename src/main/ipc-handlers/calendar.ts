@@ -1,7 +1,8 @@
 import type { IpcMainInvokeEvent } from "electron";
-import { IPC_CHANNELS, type IpcResponse } from "../../shared/ipc-channels.js";
+import { IPC_CHANNELS, type IpcRequest, type IpcResponse } from "../../shared/ipc-channels.js";
 import type { AppGraph } from "../composition/app-graph.js";
 import { defaultCalendarUiState } from "../../domain/entities/calendar-ui-state.js";
+import { ipcLog } from "../utils/log.js";
 import { validateSender, typedHandle } from "./shared.js";
 
 export function registerCalendarHandlers(graph: AppGraph): void {
@@ -9,6 +10,7 @@ export function registerCalendarHandlers(graph: AppGraph): void {
     IPC_CHANNELS.CALENDAR_GET_EVENTS,
     async (
       event: IpcMainInvokeEvent,
+      request: IpcRequest<typeof IPC_CHANNELS.CALENDAR_GET_EVENTS> | null | undefined,
     ): Promise<IpcResponse<typeof IPC_CHANNELS.CALENDAR_GET_EVENTS>> => {
       if (!validateSender(event)) {
         return {
@@ -18,9 +20,10 @@ export function registerCalendarHandlers(graph: AppGraph): void {
       }
       try {
         // Coordinated refresh: publication envelope for renderer generation tracking.
-        return await graph.calendar.getEvents();
+        // The payload is unchecked wire data: only an exact "user" may skip provider back-off.
+        return await graph.calendar.getEvents(request?.reason === "user" ? "user" : "background");
       } catch (err) {
-        console.error("[ipc] CALENDAR_GET_EVENTS error:", err);
+        ipcLog.error("calendar-request-failed", { part: "events", error: err });
         return {
           publicationGeneration: 0,
           result: {
@@ -46,7 +49,7 @@ export function registerCalendarHandlers(graph: AppGraph): void {
         }
         return status;
       } catch (err) {
-        console.error("[ipc] CALENDAR_REQUEST_PERMISSION error:", err);
+        ipcLog.error("calendar-request-failed", { part: "permission-request", error: err });
         return "denied";
       }
     },
@@ -61,7 +64,7 @@ export function registerCalendarHandlers(graph: AppGraph): void {
       try {
         return await graph.calendar.getPermissionStatus();
       } catch (err) {
-        console.error("[ipc] CALENDAR_PERMISSION_STATUS error:", err);
+        ipcLog.error("calendar-request-failed", { part: "permission-status", error: err });
         return "denied";
       }
     },
@@ -76,7 +79,8 @@ export function registerCalendarHandlers(graph: AppGraph): void {
       try {
         await graph.calendar.disconnect();
       } catch (err) {
-        console.error("[ipc] CALENDAR_DISCONNECT error:", err);
+        // Not passed on as a rejection: Settings reads the reason from the calendar status next.
+        ipcLog.error("calendar-request-failed", { part: "disconnect", error: err });
       }
     },
   );
@@ -90,7 +94,7 @@ export function registerCalendarHandlers(graph: AppGraph): void {
       try {
         return graph.calendar.getUiState();
       } catch (err) {
-        console.error("[ipc] CALENDAR_UI_STATE error:", err);
+        ipcLog.error("calendar-request-failed", { part: "ui-state", error: err });
         return defaultCalendarUiState();
       }
     },

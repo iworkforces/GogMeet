@@ -11,6 +11,7 @@ import { registerCalendarHandlers } from "../../src/main/ipc-handlers/calendar.j
 import { ipcMain } from "electron";
 import { authorizedInvokeEvent } from "../helpers/ipc-sender.js";
 import { testAppGraph } from "../helpers/app-graph.js";
+import { captureLog } from "../helpers/main-log.js";
 
 const mockIpcMain = vi.mocked(ipcMain);
 
@@ -112,6 +113,21 @@ describe("registerCalendarHandlers", () => {
       });
     });
 
+    it.each([
+      [{ reason: "user" }, "user"],
+      [{ reason: "background" }, "background"],
+      [undefined, "background"],
+      [null, "background"],
+      ["user", "background"],
+      [{}, "background"],
+      [{ reason: "USER" }, "background"],
+      [{ reason: ["user"] }, "background"],
+    ])("refreshes for payload %j as %s", async (payload, reason) => {
+      registerCalendarHandlers(calendarGraph());
+      await getRegisteredHandler("calendar:get-events")!(authorizedEvent, payload);
+      expect(mockRefreshCalendarPublication).toHaveBeenCalledExactlyOnceWith(reason);
+    });
+
     it("returns error on exception", async () => {
       mockRefreshCalendarPublication.mockRejectedValue(new Error("Calendar error"));
 
@@ -164,12 +180,16 @@ describe("registerCalendarHandlers", () => {
 
     it("returns denied on exception", async () => {
       mockRequestCalendarPermission.mockRejectedValue(new Error("fail"));
+      const lines = captureLog();
 
       registerCalendarHandlers(calendarGraph());
       const handler = getRegisteredHandler("calendar:request-permission");
 
       const result = await handler!(authorizedEvent);
       expect(result).toBe("denied");
+      expect(lines).toEqual([
+        "[error] (ipc) calendar-request-failed part=permission-request error=Error message=[redacted]",
+      ]);
     });
   });
 
@@ -194,12 +214,16 @@ describe("registerCalendarHandlers", () => {
 
     it("returns denied on exception", async () => {
       mockGetCalendarPermissionStatus.mockRejectedValue(new Error("fail"));
+      const lines = captureLog();
 
       registerCalendarHandlers(calendarGraph());
       const handler = getRegisteredHandler("calendar:permission-status");
 
       const result = await handler!(authorizedEvent);
       expect(result).toBe("denied");
+      expect(lines).toEqual([
+        "[error] (ipc) calendar-request-failed part=permission-status error=Error message=[redacted]",
+      ]);
     });
   });
 
@@ -213,12 +237,14 @@ describe("registerCalendarHandlers", () => {
 
     it("disconnect swallows errors", async () => {
       mockDisconnectCalendar.mockRejectedValue(new Error("disc fail"));
-      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const lines = captureLog();
       registerCalendarHandlers(calendarGraph());
       const handler = getRegisteredHandler("calendar:disconnect");
       await handler!(authorizedEvent);
-      expect(err).toHaveBeenCalled();
-      err.mockRestore();
+      // Settings reads the reason from the state.
+      expect(lines).toEqual([
+        "[error] (ipc) calendar-request-failed part=disconnect error=Error message=[redacted]",
+      ]);
     });
 
     it("ui-state returns default for unauthorized", async () => {
@@ -232,12 +258,14 @@ describe("registerCalendarHandlers", () => {
       mockGetCalendarUiState.mockImplementation(() => {
         throw new Error("ui fail");
       });
-      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const lines = captureLog();
       registerCalendarHandlers(calendarGraph());
       const handler = getRegisteredHandler("calendar:ui-state");
       const result = await handler!(authorizedEvent);
       expect(result).toMatchObject({ phase: "disconnected" });
-      err.mockRestore();
+      expect(lines).toEqual([
+        "[error] (ipc) calendar-request-failed part=ui-state error=Error message=[redacted]",
+      ]);
     });
   });
 });
