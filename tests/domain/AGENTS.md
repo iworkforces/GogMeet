@@ -27,4 +27,5 @@ Vitest project `domain`: Node, no Electron, high coverage floors on `src/domain/
 - Assert on `Result` discriminants (`ok` / `kind`), not thrown strings.
 - Use `asTest*` helpers for known-good brands; call production validators for failure paths.
 - Suffix hosts (`.zoom.us`, `.webex.com`) belong to allowlist tests. `MEETING_URL_ALLOWLIST` is exact-host prefixes only.
+- Prove linear growth with `linear-growth.ts` (one large input against 64 small ones), not with a time limit.
 - Quiet-hours and settings migration stay here. IPC restart behavior stays in `tests/main`.

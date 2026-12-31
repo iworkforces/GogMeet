@@ -1,12 +1,12 @@
 # Main Process Test Suite
 
-Vitest project `main`: Node, `tests/setup.main.ts` (Electron mock plus `setup.as.ts`). Flat `*.test.ts` files. `swift/` holds only the helper-process, parser, and occurrence-identity suites. Binary-manager, guards, and watch-sidecar tests stay in this directory.
+Vitest project `main`: Node, `tests/setup.main.ts` (Electron mock plus `setup.as.ts`). Flat `*.test.ts` files. `swift/` holds the helper-process, parser, midnight-overlap, occurrence-identity, event-text, and helper-program suites. Binary-manager, guards, and watch-sidecar tests stay in this directory.
 
 ## Areas
 
 | Area | Lock |
 |------|------|
-| Graph / lifecycle | `app-graph*`, `lifecycle`, `app-bootstrap`, `index-bootstrap` |
+| Graph / lifecycle | `app-graph*`, `lifecycle`, `index-bootstrap` |
 | Scheduler | `scheduler-*`, `late-join`. Pure plan has no timers. Re-read Map/Set refs after reset |
 | Calendar | `calendar*`, `google-*`, `fixture`, `offline-cache`, `stub-unsupported-provider` |
 | Swift | `swift/*` plus top-level binary-manager, guards, watch sidecar |
@@ -26,7 +26,7 @@ Domain-pure suites live under `tests/domain/`. `preload.test.ts` is the allowed 
 - Prefer `testAppGraph` over a partial graph object.
 - Scheduler resets expose `_resetForTest` / `_resetForceTestState`.
 - OAuth, sync tokens, offline cache, and settings use `mkdtemp` and a mocked `safeStorage`.
-- `swift/event-occurrence-identity.test.ts` runs real `swiftc` on Darwin (`describe.skipIf`, long timeout).
+- `swift/event-occurrence-identity.test.ts`, `event-text.test.ts`, and `helper-program.test.ts` run real `swiftc` on Darwin (`describe.skipIf`, long timeout).
 - Binary-manager compile retry flushes `setTimeout` with microtasks. Fake timers hang Windows CI.
 - Provider tests pass `AbortSignal` into `getEvents`.
 

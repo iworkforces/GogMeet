@@ -4,17 +4,30 @@ Vitest workspace (`vitest.workspace.ts`): seven projects. `tests/bench/` and `vi
 
 ## Projects
 
-| Project | Env | Setup | Scope | Floors (L/S/F/B) |
-|---------|-----|-------|-------|------------------|
-| `domain` | Node | `setup.as.ts` | `src/domain/**` | 90/90/90/80 |
-| `application` | Node | `setup.as.ts` | ports and use cases | 80/80/80/70 |
-| `main` | Node | `setup.main.ts` | Electron main, scheduler, providers, Swift, IPC, tray | 90/90/90/80 |
-| `renderer` | jsdom | `setup.as.ts` | browser UI | soft 70/70/70/50 |
-| `vertical` | jsdom | `setup.as.ts` | `tests/vertical/**` | none |
-| `shared` | Node | `setup.as.ts` | IPC, cast, aurora | 90/90/80/80 |
-| `scripts` | Node | `setup.as.ts` | `scripts/` | none |
+| Project | Env | Setup | Scope |
+|---------|-----|-------|-------|
+| `domain` | Node | `setup.as.ts` | `src/domain/**` |
+| `application` | Node | `setup.as.ts` | ports and use cases |
+| `main` | Node | `setup.main.ts` | Electron main, scheduler, providers, Swift, IPC, tray |
+| `renderer` | jsdom | `setup.as.ts` | browser UI |
+| `vertical` | jsdom | `setup.as.ts` | `tests/vertical/**` |
+| `shared` | Node | `setup.as.ts` | IPC, cast, aurora |
+| `scripts` | Node | `setup.as.ts` | `scripts/` |
 
-Global include is `src/**/*.{ts,tsx}` with floors **90/90/90/80**. Excludes: `swift/calendar-watch-sidecar.ts`, `calendar/providers/darwin-eventkit.ts`. Shared also excludes type-only `alert.ts` and `app-state.ts`.
+## Coverage floors
+
+`bun run test:coverage` fails when any row is below its floor. The floors count the files under a path, whichever project runs them. They sit in the root `thresholds` of `vitest.workspace.ts`, because Vitest ignores coverage options inside a project.
+
+| Files | Lines | Statements | Functions | Branches |
+|-------|-------|------------|-----------|----------|
+| all of `src/**/*.{ts,tsx}` | 90 | 90 | 90 | 80 |
+| `src/main/**` | 90 | 90 | 90 | 80 |
+| `src/main/application/**` | 80 | 80 | 80 | 70 |
+| `src/domain/**` | 97 | 97 | 96 | 96 |
+| `src/shared/**` | 90 | 90 | 80 | 80 |
+| `src/renderer/**` | 97 | 95 | 97 | 90 |
+
+Excluded from every row: `swift/calendar-watch-sidecar.ts` and `calendar/providers/darwin-eventkit.ts`. `src/preload` counts only in the first row. When an area falls below its floor, add a test for the behaviour that lost it; do not lower the floor.
 
 Child notes: `tests/{main,renderer,shared,helpers,domain,application}/AGENTS.md`. Script suites are listed in `scripts/AGENTS.md`.
 
@@ -24,12 +37,12 @@ Child notes: `tests/{main,renderer,shared,helpers,domain,application}/AGENTS.md`
 tests/
 ├── setup.main.ts    # Electron mock; imports setup.as.ts
 ├── setup.as.ts      # Object.prototype.As
-├── helpers/         # test-utils, ipc-sender, app-graph, scheduler-runtime
+├── helpers/         # shared factories and script runners; see helpers/AGENTS.md
 ├── domain/ application/ shared/ scripts/
-├── main/            # flat *.test.ts plus swift/ (three files)
+├── main/            # flat *.test.ts plus swift/ (six suites, three of them run swiftc)
 ├── renderer/
 ├── vertical/        # calendar-publication.test.ts
-└── bench/           # *.bench.ts plus calendar-parser-fixtures.ts
+└── bench/           # *.bench.ts plus bench-run.ts and calendar-parser-fixtures.ts
 ```
 
 ## Patterns
