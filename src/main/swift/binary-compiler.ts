@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-import { BINARY_PATH } from "./binary-cache.js";
+import { isObjectRecord } from "../../domain/entities/type-guards.js";
+import { swiftLog } from "../utils/log.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -14,49 +15,63 @@ const COMPILE_RETRY_MAX_MS = 30_000;
 /** Hard timeout for a single swiftc invocation (ms). */
 const SWIFTC_TIMEOUT_MS = 20_000;
 
-function logError(error: unknown): void {
-  console.error("[binary-manager]", error);
+/** A Mac without the tools has a `swiftc` stub that only prints one of these. */
+const MISSING_TOOLS_RE =
+  /xcode-select: |xcrun: error: (?:invalid active developer path|unable to find utility)/;
+
+/** Named, because the log has no room for the advice in the message. */
+class MissingCompilerError extends Error {
+  override readonly name = "MissingCompilerError";
 }
 
-function sleep(ms: number): Promise<void> {
+/** Wait between attempts. Resolves early on abort; the caller checks the signal. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    if (typeof t.unref === "function") {
-      t.unref();
-    }
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", finish, { once: true });
   });
 }
 
-/**
- * Run `swiftc` with the given args. Uses the built-in `timeout` option which
- * sends the configured `killSignal` (SIGTERM) after the deadline; Node's
- * child_process module reaps the child internally, preventing zombies.
- *
- * The L14 requirement asks for explicit SIGTERM-then-SIGKILL escalation. With
- * the current `promisify(execFile)` API, the underlying ChildProcess is not
- * exposed to user code, so we rely on Node's built-in timeout kill. If a
- * future case of `swiftc` ignoring SIGTERM surfaces, switch this to a direct
- * `execFile` call so we can hold a child reference and SIGKILL after
- * `KILL_GRACE_MS`.
- */
-async function runSwiftc(args: string[]): Promise<void> {
+/** Retrying cannot install a compiler, so these failures end the cycle at once. */
+function isMissingCompiler(err: unknown): boolean {
+  if (!isObjectRecord(err)) return false;
+  return (
+    err["code"] === "ENOENT" ||
+    (typeof err["message"] === "string" && MISSING_TOOLS_RE.test(err["message"]))
+  );
+}
+
+/** Run `swiftc`. The deadline and the signal both end it with SIGTERM. */
+async function runSwiftc(args: string[], signal: AbortSignal): Promise<void> {
   await execFileAsync("swiftc", args, {
     timeout: SWIFTC_TIMEOUT_MS,
     killSignal: "SIGTERM",
+    signal,
   });
 }
 
 /**
  * Run a single end-to-end compile attempt: primary swiftc, fallback to
- * explicit SDK on failure. Throws if both attempts fail.
+ * explicit SDK on failure. Throws the primary error if both fail, because the
+ * fallback mostly complains that Xcode.app is not installed.
  */
-async function compileOnce(swiftSrc: string): Promise<void> {
+async function compileOnce(
+  swiftSrc: string,
+  outputPath: string,
+  signal: AbortSignal,
+): Promise<void> {
   // Compile with architecture-appropriate target
-  // -target <arch>-apple-macosx11.0: Match Electron process architecture
+  // -target <arch>-apple-macosx13.0: Match Electron process architecture and minimum macOS
   // -Osize: Optimize for size (same performance, smaller binary)
   // -whole-module-optimization: Enable cross-file optimizations
   const swiftTarget =
-    process.arch === "arm64" ? "arm64-apple-macosx11.0" : "x86_64-apple-macosx11.0";
+    process.arch === "arm64" ? "arm64-apple-macosx13.0" : "x86_64-apple-macosx13.0";
   const swiftFlags = [
     swiftSrc,
     "-target",
@@ -64,58 +79,79 @@ async function compileOnce(swiftSrc: string): Promise<void> {
     "-Osize",
     "-whole-module-optimization",
     "-o",
-    BINARY_PATH,
+    outputPath,
   ];
 
   try {
-    await runSwiftc(swiftFlags);
+    await runSwiftc(swiftFlags, signal);
+    swiftLog.working("compile", "default-sdk");
   } catch (primaryErr) {
-    logError(primaryErr);
+    signal.throwIfAborted();
+    if (isMissingCompiler(primaryErr)) throw primaryErr;
+    swiftLog.failing("compile", { part: "default-sdk", error: primaryErr });
     // Fallback with explicit SDK path (for some CI environments)
-    await runSwiftc([
-      ...swiftFlags,
-      "-sdk",
-      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
-    ]);
+    try {
+      await runSwiftc(
+        [
+          ...swiftFlags,
+          "-sdk",
+          "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+        ],
+        signal,
+      );
+      swiftLog.working("compile", "xcode-sdk");
+    } catch (fallbackErr) {
+      signal.throwIfAborted();
+      swiftLog.failing("compile", { part: "xcode-sdk", error: fallbackErr });
+      throw primaryErr;
+    }
   }
 }
 
 /**
  * Compile with bounded retries and exponential backoff. Throws a descriptive
- * fatal error after the retry budget is exhausted.
+ * fatal error with the first failure as its cause, or the abort reason.
  */
-export async function compileWithRetries(swiftSrc: string): Promise<void> {
-  let lastError: unknown;
+export async function compileWithRetries(
+  swiftSrc: string,
+  outputPath: string,
+  signal: AbortSignal,
+): Promise<void> {
+  let firstError: unknown;
   for (let attempt = 0; attempt < MAX_COMPILE_RETRIES; attempt++) {
     try {
-      await compileOnce(swiftSrc);
+      await compileOnce(swiftSrc, outputPath, signal);
       return;
     } catch (err) {
-      lastError = err;
-      const isLastAttempt = attempt === MAX_COMPILE_RETRIES - 1;
-      if (isLastAttempt) {
-        break;
+      signal.throwIfAborted();
+      if (isMissingCompiler(err)) {
+        // The tray shows the first 80 characters of an error, so keep this short.
+        throw new MissingCompilerError(
+          "Install the Xcode Command Line Tools: run xcode-select --install in Terminal.",
+          { cause: err },
+        );
       }
+      firstError ??= err;
+      if (attempt === MAX_COMPILE_RETRIES - 1) break;
       const delay = Math.min(COMPILE_RETRY_BASE_MS * 2 ** attempt, COMPILE_RETRY_MAX_MS);
-      console.warn(
+      console.log(
         `[binary-manager] swiftc failed (attempt ${attempt + 1}/${MAX_COMPILE_RETRIES}); retrying in ${delay}ms`,
       );
-      logError(err);
-      await sleep(delay);
+      await sleep(delay, signal);
+      signal.throwIfAborted();
     }
   }
-  const cause = lastError instanceof Error ? lastError.message : String(lastError);
-  const finalErr = new Error(
+  const cause = firstError instanceof Error ? firstError.message : String(firstError);
+  throw new Error(
     `Failed to compile Swift helper after ${MAX_COMPILE_RETRIES} attempts: ${cause}`,
-    lastError instanceof Error ? { cause: lastError } : undefined,
+    { cause: firstError },
   );
-  throw finalErr;
 }
 
 /** Strip debug symbols from compiled binary for smaller size. Optional — failures are logged. */
-export async function stripBinary(): Promise<void> {
+export async function stripBinary(path: string): Promise<void> {
   try {
-    await execFileAsync("strip", ["-x", "-S", BINARY_PATH], { timeout: 5_000 });
+    await execFileAsync("strip", ["-x", "-S", path], { timeout: 5_000 });
   } catch (err) {
     // Stripping is optional - binary will still work if this fails
     console.debug("[binary-manager]", err);
