@@ -24,8 +24,16 @@ export function summarizeDurations(durations) {
     max: sorted[sorted.length - 1] ?? null,
     p50: percentile(sorted, 50),
     p95: percentile(sorted, 95),
-    coefficientOfVariation: coefficientOfVariation(durations),
+    // Of the sorted values, so that rounding does not depend on the order of the samples.
+    coefficientOfVariation: coefficientOfVariation(sorted),
   };
+}
+
+/** `--output-dir <dir>`, or the harness's own folder under `.omo/evidence/`. */
+export function resolveOutputDir(argv, defaultFolder) {
+  const flag = argv.lastIndexOf("--output-dir");
+  const requested = flag === -1 ? undefined : argv[flag + 1];
+  return requested ? requested : join(process.cwd(), ".omo/evidence", defaultFolder);
 }
 
 export function writeReceiptJson(evidenceDir, receipt) {
@@ -36,38 +44,40 @@ export function writeReceiptJson(evidenceDir, receipt) {
 }
 
 /**
- * Parent exit contract for packaged probes:
- * - blocked (missing package/OS/arch) → 0
- * - retained / threshold rejected (evidence complete) → 0
- * - timeout / crash / protocol failure after launch → 1
+ * How a measurement ended. Whoever creates a reason also gives it its kind, so a new reason
+ * cannot count as a success because nobody added its text to a list:
+ * - `blocked`: nothing was launched, a prerequisite is missing
+ * - `retained` / `threshold`: a complete measurement, kept or rejected by a limit
+ * - `failure`: the probe was launched and left no usable measurement
  */
-export function exitCodeForNativeOutcome(outcome) {
-  if (outcome == null) return 0;
-  if (outcome === "blocked") return 0;
-  if (outcome === "timeout" || outcome === "crash") return 1;
-  if (outcome === "ok" || outcome === "retained" || outcome === "rejected") return 0;
-  // Unknown launched failure classes (missing-trace, parse failures after launch, etc.)
-  if (
-    typeof outcome === "string" &&
-    (outcome.includes("timeout") ||
-      outcome.includes("crash") ||
-      outcome.includes("missing-trace") ||
-      outcome.includes("malformed") ||
-      outcome.startsWith("probe-surface"))
-  ) {
-    return 1;
-  }
-  return 0;
+export const blocked = (reason) => ({ ok: false, kind: "blocked", reason });
+export const retained = (reason) => ({ ok: true, kind: "retained", reason });
+export const rejectedByThreshold = (reason) => ({ ok: false, kind: "threshold", reason });
+export const protocolFailure = (reason) => ({ ok: false, kind: "failure", reason });
+
+const SUCCESSFUL_KINDS = new Set(["blocked", "retained", "threshold"]);
+
+/** Exit code for all packaged harnesses. Anything unclassified is a failure. */
+export function exitCodeForOutcome(outcome) {
+  return SUCCESSFUL_KINDS.has(outcome?.kind) ? 0 : 1;
 }
 
-/** Prefer packaging-helper status when present; else receipt reason after native launch. */
-export function exitCodeFromProbeResult(probeResult, receiptStatus, receiptReason) {
-  if (probeResult?.status === "blocked") return 0;
-  if (probeResult?.status === "timeout" || probeResult?.status === "crash") return 1;
-  if (probeResult?.status === "ok") {
-    // Evidence parsed; threshold reject stays 0
-    return 0;
-  }
-  if (receiptStatus === "blocked") return 0;
-  return exitCodeForNativeOutcome(receiptReason ?? receiptStatus);
+/** The part of a receipt that says how the measurement ended. */
+export function receiptOutcome({ kind, reason }) {
+  return {
+    status: kind === "blocked" || kind === "retained" ? kind : "rejected",
+    reason,
+    nativeExecuted: kind !== "blocked",
+  };
+}
+
+/** Write the receipt before anything else: it is what explains a failure. Returns the exit code. */
+export function writeOutcomeReceipt(evidenceDir, experiment, outcome, fields) {
+  writeReceiptJson(evidenceDir, {
+    experiment,
+    productChange: "none",
+    ...receiptOutcome(outcome),
+    ...fields,
+  });
+  return exitCodeForOutcome(outcome);
 }
