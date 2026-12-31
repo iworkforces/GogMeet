@@ -64,5 +64,10 @@ export default defineConfig({
 ],
   source: {
     tsconfigPath: './src/main/tsconfig.json',
+    // Installed apps don't have the variable, so packaged builds carry the public
+    // client ID. Without it the value is empty and Google sign-in is unavailable.
+    define: {
+      __GOOGLE_OAUTH_CLIENT_ID__: JSON.stringify((process.env['GOOGLE_OAUTH_CLIENT_ID'] ?? '').trim()),
+    },
   },
 });
