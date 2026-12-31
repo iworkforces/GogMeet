@@ -1,11 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { EventId } from "../../src/domain/entities/brand.js";
 import type { MeetingEvent } from "../../src/domain/entities/meeting-event.js";
-import { asTestEventId, createMockEvent } from "../helpers/test-utils.js";
+import {
+  asTestEventId,
+  asTestIsoUtc,
+  createMockEvent,
+  createMockSettings,
+  okCalendarResult,
+} from "../helpers/test-utils.js";
+import type { SchedulerFacade } from "../../src/main/scheduler/facade.js";
 import type { SchedulerRuntime } from "../../src/main/scheduler/runtime.js";
-import { DEFAULT_SETTINGS } from "../../src/domain/entities/settings.js";
+import type { FiredEntry } from "../../src/main/scheduler/state/state-timers.js";
+import { DEFAULT_SETTINGS, type AppSettings } from "../../src/domain/entities/settings.js";
 import { createSchedulerState } from "../../src/main/scheduler/state/index.js";
-import { schedulerTestContext } from "../helpers/scheduler-runtime.js";
+import { captureLog } from "../helpers/main-log.js";
+import { schedulerTestContext, type SchedulerTestContext } from "../helpers/scheduler-runtime.js";
 
 vi.mock("../../src/main/windows/alert-window.js", () => ({
   showAlert: vi.fn(),
@@ -14,6 +23,7 @@ vi.mock("../../src/main/windows/alert-window.js", () => ({
 const { showAlert } = await import("../../src/main/windows/alert-window.js");
 const { scheduleAlertTimer, cancelAlertTimer, ALERT_OFFSET_MS } =
   await import("../../src/main/scheduler/alert-timer.js");
+const { createSchedulerFacade } = await import("../../src/main/scheduler/facade.js");
 
 function makeEvent(overrides: Partial<MeetingEvent> = {}): MeetingEvent {
   return createMockEvent({ id: asTestEventId("evt-1"), title: "Standup", ...overrides });
@@ -21,7 +31,7 @@ function makeEvent(overrides: Partial<MeetingEvent> = {}): MeetingEvent {
 
 describe("scheduleAlertTimer", () => {
   let alertTimers: Map<EventId, ReturnType<typeof setTimeout>>;
-  let alertFiredEvents: Map<EventId, number>;
+  let alertFiredEvents: Map<EventId, FiredEntry>;
   let runtime: SchedulerRuntime;
 
   beforeEach(() => {
@@ -87,6 +97,7 @@ describe("scheduleAlertTimer", () => {
     vi.mocked(showAlert).mockImplementation(() => {
       throw new Error("window creation failed");
     });
+    const lines = captureLog();
 
     const event = makeEvent();
     const delay = 120_000;
@@ -95,6 +106,7 @@ describe("scheduleAlertTimer", () => {
     // Should not throw
     expect(() => vi.advanceTimersByTime(delay)).not.toThrow();
     expect(alertFiredEvents.has(event.id)).toBe(true);
+    expect(lines).toEqual(["[error] (scheduler) alert-failed error=Error message=[redacted]"]);
   });
 
   it("cancels existing timer before scheduling new one (idempotent)", () => {
@@ -173,7 +185,10 @@ describe("scheduleAlertTimer", () => {
     vi.advanceTimersByTime(0);
 
     expect(runtime.state.alertTimers.has(event.id)).toBe(false);
-    expect(runtime.state.alertFiredEvents.get(event.id)).toBe(endMs + 15 * 60_000);
+    expect(runtime.state.alertFiredEvents.get(event.id)).toEqual({
+      startMs: Date.parse(event.startDate),
+      expiresAt: endMs + 15 * 60_000,
+    });
     expect(showAlert).toHaveBeenCalledTimes(quiet ? 0 : 1);
     expect(runtime.state.firedEvents.has(event.id)).toBe(false);
   });
@@ -214,7 +229,10 @@ describe("scheduleAlertTimer", () => {
     };
     vi.advanceTimersByTime(60_000);
     expect(showAlert).not.toHaveBeenCalled();
-    expect(runtime.state.alertFiredEvents.get(event.id)).toBe(endMs + 15 * 60_000);
+    expect(runtime.state.alertFiredEvents.get(event.id)).toEqual({
+      startMs: Date.parse(event.startDate),
+      expiresAt: endMs + 15 * 60_000,
+    });
     expect(runtime.state.firedEvents.has(event.id)).toBe(false);
   });
 
@@ -348,7 +366,7 @@ describe("cancelAlertTimer", () => {
 
 describe("scheduleAlertTimer TTL suppression", () => {
   let alertTimers: Map<EventId, ReturnType<typeof setTimeout>>;
-  let alertFiredEvents: Map<EventId, number>;
+  let alertFiredEvents: Map<EventId, FiredEntry>;
   let runtime: SchedulerRuntime;
   const FIFTEEN_MIN_MS = 15 * 60 * 1000;
 
@@ -371,6 +389,135 @@ describe("scheduleAlertTimer TTL suppression", () => {
     const endMs = Date.now() + 30 * 60_000;
     scheduleAlertTimer(runtime, event, 120_000, endMs);
     vi.advanceTimersByTime(60_000);
-    expect(alertFiredEvents.get(event.id)).toBe(endMs + FIFTEEN_MIN_MS);
+    expect(alertFiredEvents.get(event.id)).toEqual({
+      startMs: Date.parse(event.startDate),
+      expiresAt: endMs + FIFTEEN_MIN_MS,
+    });
+  });
+});
+
+describe("an armed alert across polls", () => {
+  const MINUTE = 60_000;
+  let settings: AppSettings;
+  let context: SchedulerTestContext;
+  let facade: SchedulerFacade;
+
+  function meetingIn(delayMs: number, overrides: Partial<MeetingEvent> = {}): MeetingEvent {
+    const startMs = Date.now() + delayMs;
+    return makeEvent({
+      startDate: asTestIsoUtc(new Date(startMs).toISOString()),
+      endDate: asTestIsoUtc(new Date(startMs + 30 * MINUTE).toISOString()),
+      ...overrides,
+    });
+  }
+
+  function calendarReturns(event: MeetingEvent): void {
+    context.refresh.mockResolvedValue({
+      publicationGeneration: 1,
+      result: okCalendarResult([event]),
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 2, 12, 0));
+    vi.mocked(showAlert).mockReset();
+    settings = createMockSettings({ openBeforeMinutes: 1, alertLeadSeconds: 60 });
+    context = schedulerTestContext(() => settings);
+    facade = createSchedulerFacade(context.dependencies, context.runtime);
+  });
+
+  afterEach(() => {
+    facade.stop();
+    vi.useRealTimers();
+  });
+
+  it("shows once after forced polls that return the same event", async () => {
+    const event = meetingIn(10 * MINUTE);
+    calendarReturns(event);
+    await facade.forcePoll({ reason: "user" });
+    await facade.forcePoll({ reason: "user" });
+    await facade.forcePoll({ reason: "user" });
+
+    await vi.advanceTimersByTimeAsync(8 * MINUTE - 1);
+    expect(showAlert).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(showAlert).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(4 * MINUTE);
+    expect(showAlert).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the armed timer and shows the new title after a rename", async () => {
+    const event = meetingIn(10 * MINUTE, { title: "Standpu" });
+    calendarReturns(event);
+    await facade.forcePoll({ reason: "user" });
+    const armed = context.runtime.state.alertTimers.get(event.id);
+    expect(armed).toBeDefined();
+    calendarReturns({ ...event, title: "Standup" });
+    await facade.forcePoll({ reason: "user" });
+    expect(context.runtime.state.alertTimers.get(event.id)).toBe(armed);
+
+    await vi.advanceTimersByTimeAsync(8 * MINUTE);
+
+    expect(showAlert).toHaveBeenCalledOnce();
+    const [shown, , , canShow] = vi.mocked(showAlert).mock.calls[0] ?? [];
+    expect(shown).toEqual({ ...event, title: "Standup" });
+    expect(canShow?.()).toBe(true);
+  });
+
+  it("keeps a presented alert eligible through a rename but not through a URL change", async () => {
+    const event = meetingIn(10 * MINUTE);
+    calendarReturns(event);
+    await facade.forcePoll({ reason: "user" });
+    await vi.advanceTimersByTimeAsync(8 * MINUTE);
+    const canShow = vi.mocked(showAlert).mock.calls[0]?.[3];
+
+    calendarReturns({ ...event, title: "Renamed" });
+    await facade.forcePoll({ reason: "user" });
+    expect(canShow?.()).toBe(true);
+
+    calendarReturns({ ...event, title: "Renamed", meetUrl: undefined });
+    await facade.forcePoll({ reason: "user" });
+    expect(canShow?.()).toBe(false);
+  });
+
+  it("shows an alert that is due exactly at the start", async () => {
+    settings = createMockSettings({ openBeforeMinutes: 0, alertLeadSeconds: 0 });
+    const event = meetingIn(MINUTE);
+    calendarReturns(event);
+    await facade.forcePoll({ reason: "user" });
+
+    await vi.advanceTimersByTimeAsync(MINUTE);
+
+    expect(showAlert).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a due-at-start alert through a poll that lands on the start", async () => {
+    settings = createMockSettings({ openBeforeMinutes: 0, alertLeadSeconds: 0 });
+    const event = meetingIn(MINUTE);
+    calendarReturns(event);
+    await facade.forcePoll({ reason: "user" });
+    await vi.advanceTimersByTimeAsync(MINUTE - 1);
+    // The clock reaches the start before the timer callback does.
+    vi.setSystemTime(Date.now() + 1);
+
+    await facade.forcePoll({ reason: "user" });
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(showAlert).toHaveBeenCalledOnce();
+    expect(vi.mocked(showAlert).mock.calls[0]?.[3]()).toBe(true);
+  });
+
+  it("drops a callback that wakes minutes after the start and leaves no timer entry", () => {
+    const event = meetingIn(10 * MINUTE);
+    scheduleAlertTimer(context.runtime, event, 9 * MINUTE, Date.now() + 40 * MINUTE);
+    // Sleep: the wall clock moves on while the timer's remaining delay does not.
+    vi.setSystemTime(Date.now() + 5 * MINUTE);
+
+    vi.advanceTimersByTime(8 * MINUTE);
+
+    expect(showAlert).not.toHaveBeenCalled();
+    expect(context.runtime.state.alertTimers.has(event.id)).toBe(false);
+    expect(context.runtime.state.alertOwners.has(event.id)).toBe(false);
   });
 });

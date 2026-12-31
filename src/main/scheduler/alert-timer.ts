@@ -5,7 +5,9 @@ import { FIRED_EVENT_TTL_MS } from "./state/state-timers.js";
 import { showAlert } from "../windows/alert-window.js";
 import type { SchedulerRuntime } from "./runtime.js";
 import { cancelPendingBrowserOpenForState } from "./cancel-pending-browser-open.js";
+import { TIMER_TOLERANCE_MS } from "./late-join.js";
 import { isInQuietHours } from "../../domain/entities/settings.js";
+import { schedulerLog } from "../utils/log.js";
 import type { TimersState } from "./state/state-timers.js";
 
 /** Default alert lead before browser open (overridden by settings). */
@@ -22,7 +24,6 @@ export function scheduleAlertTimer(
   event: MeetingEvent,
   effectiveDelay: number,
   endMs: number,
-  shouldAbort?: () => boolean,
   alertLeadMs: number = DEFAULT_ALERT_OFFSET_MS,
   openAtMs?: number,
 ): void {
@@ -33,6 +34,7 @@ export function scheduleAlertTimer(
   const owner = {};
   alertOwners.set(event.id, owner);
 
+  const startMs = new Date(event.startDate).getTime();
   const alertDelayMs = Math.max(0, effectiveDelay - alertLeadMs);
   const autoOpenAt: IsoUtc | undefined = (() => {
     if (openAtMs === undefined) return undefined;
@@ -48,9 +50,13 @@ export function scheduleAlertTimer(
       alertOwners.get(event.id) !== owner
     )
       return;
-    if (shouldAbort?.()) return;
     alertTimers.delete(event.id);
-    alertFiredEvents.set(event.id, endMs + FIRED_EVENT_TTL_MS);
+    // The wall clock can jump past the start while the machine sleeps.
+    if (Date.now() >= startMs + TIMER_TOLERANCE_MS) {
+      alertOwners.delete(event.id);
+      return;
+    }
+    alertFiredEvents.set(event.id, { startMs, expiresAt: endMs + FIRED_EVENT_TTL_MS });
     const isCurrent = (): boolean =>
       runtime.state === state &&
       runtime.lifecycleGeneration === generation &&
@@ -64,9 +70,11 @@ export function scheduleAlertTimer(
       );
     };
     if (!canShow()) return;
+    // A rename updates the snapshot and leaves this timer armed.
+    const title = state.scheduledEventData.get(event.id)?.title ?? event.title;
     try {
       showAlert(
-        event,
+        { ...event, title },
         () => {
           if (isCurrent()) cancelPendingBrowserOpenForState(event.id, state);
         },
@@ -74,11 +82,10 @@ export function scheduleAlertTimer(
         canShow,
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error("[scheduler] Alert presentation failed:", message);
+      schedulerLog.error("alert-failed", { error: err });
     }
     console.log(
-      `[scheduler] Alert shown for "${event.title}" (${Math.round(alertDelayMs / 1000)}s before open)`,
+      `[scheduler] Alert shown for "${title}" (${Math.round(alertDelayMs / 1000)}s before open)`,
     );
   }, alertDelayMs);
   alertTimers.set(event.id, alertHandle);
