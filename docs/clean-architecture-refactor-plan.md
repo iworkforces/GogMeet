@@ -921,7 +921,7 @@ These exist in today’s `scheduler/index.ts` + facade and must not be lost when
 | Start-time change: cancel timers, `clearInMeetingState`, delete snapshot, **clear** `firedEvents`/`alertFiredEvents` (allow re-fire) | Prefer ADT: `clear-fired`, `clear-alert-fired`, `clear-in-meeting`, cancel-*, re-arm |
 | Title-only change: tray title update without re-arm | ADT: `update-title-only` |
 | `setLateJoinGraceFromSettings` each poll | `SchedulePlan.lateJoinGraceMs` or impure shell before plan |
-| Poll-epoch / `shouldAbort` / `lifecycleGeneration` for in-flight callbacks | **Remains impure** on SchedulerService / timer callbacks — not inside pure plan |
+| Poll-epoch / `lifecycleGeneration` for in-flight callbacks | **Remains impure** on SchedulerService / timer callbacks — not inside pure plan |
 | `cancelStaleEntries` / prune removed event ids after loop | ADT: `prune-absent` **or** impure shell after interpret using `activeIds` |
 | Restart preserves `firedEvents` suppression | Service-level `stop`/`start` options — **not** planSchedule; golden: `scheduler-restart-preserves-suppression` |
 | Force-poll coalesce / `inFlightPoll` | Facade/SchedulerService only |
