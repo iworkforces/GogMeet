@@ -18,6 +18,7 @@ function buildScheduleSnapshot(runtime: SchedulerRuntime): ScheduleSnapshot {
     scheduledEventData: state.scheduledEventData,
     inMeetingIds: new Set(state.inMeetingIntervals.keys()),
     activeTitleEventId: state.activeTitleEventId,
+    armedTitleIds: new Set([...state.titleTimers.keys(), ...state.countdownIntervals.keys()]),
     previousActiveIds: new Set<EventId>([
       ...state.timers.keys(),
       ...state.titleTimers.keys(),
@@ -37,12 +38,9 @@ export function scheduleEvents(runtime: SchedulerRuntime, events: readonly Meeti
   const now = Date.now();
   const settings = runtime.dependencies.settings.get();
 
-  const capturedEpoch = runtime.state.pollEpoch;
-  const shouldAbort = (): boolean => runtime.state.pollEpoch !== capturedEpoch;
-
   const plan = planSchedule(events, settings, now, buildScheduleSnapshot(runtime), {
     lateJoinGraceMs: settings.lateJoinGraceMinutes * 60_000,
   });
 
-  interpretSchedulePlan(runtime, plan, { shouldAbort });
+  interpretSchedulePlan(runtime, plan);
 }
