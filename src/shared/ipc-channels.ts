@@ -1,5 +1,8 @@
 import type { CalendarPermission } from "../domain/entities/calendar-result.js";
-import type { CalendarPublication } from "../domain/entities/calendar-publication.js";
+import type {
+  CalendarPublication,
+  CalendarRefreshReason,
+} from "../domain/entities/calendar-publication.js";
 import type { CalendarUiState } from "../domain/entities/calendar-ui-state.js";
 import type { EventId, MeetUrl, WindowHeight } from "../domain/entities/brand.js";
 import type { AppSettings } from "../domain/entities/settings.js";
@@ -35,7 +38,11 @@ export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
  * Each entry maps a channel string to its `{ request; response }` payload types.
  */
 export interface IpcChannelMap {
-  [IPC_CHANNELS.CALENDAR_GET_EVENTS]: { request: void; response: CalendarPublication };
+  [IPC_CHANNELS.CALENDAR_GET_EVENTS]: {
+    /** `user` marks a deliberate refresh, which main lets through provider back-off. */
+    request: { reason: CalendarRefreshReason };
+    response: CalendarPublication;
+  };
   [IPC_CHANNELS.CALENDAR_REQUEST_PERMISSION]: { request: void; response: CalendarPermission };
   [IPC_CHANNELS.CALENDAR_PERMISSION_STATUS]: { request: void; response: CalendarPermission };
   [IPC_CHANNELS.CALENDAR_DISCONNECT]: { request: void; response: void };

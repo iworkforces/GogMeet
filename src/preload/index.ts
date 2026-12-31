@@ -7,7 +7,10 @@ import {
 } from "../shared/ipc-channels.js";
 import type { AlertPayload } from "../shared/alert.js";
 import type { AppSettings } from "../domain/entities/settings.js";
-import type { CalendarPublication } from "../domain/entities/calendar-publication.js";
+import type {
+  CalendarPublication,
+  CalendarRefreshReason,
+} from "../domain/entities/calendar-publication.js";
 import {
   asEventId,
   asMeetUrl,
@@ -45,8 +48,10 @@ function joinMeeting(
 
 const baseApi = {
   calendar: {
-    getEvents: (): Promise<IpcResponse<typeof IPC_CHANNELS.CALENDAR_GET_EVENTS>> =>
-      ipcRenderer.invoke(IPC_CHANNELS.CALENDAR_GET_EVENTS),
+    getEvents: (
+      reason: CalendarRefreshReason = "background",
+    ): Promise<IpcResponse<typeof IPC_CHANNELS.CALENDAR_GET_EVENTS>> =>
+      ipcRenderer.invoke(IPC_CHANNELS.CALENDAR_GET_EVENTS, { reason }),
 
     requestPermission: (): Promise<IpcResponse<typeof IPC_CHANNELS.CALENDAR_REQUEST_PERMISSION>> =>
       ipcRenderer.invoke(IPC_CHANNELS.CALENDAR_REQUEST_PERMISSION),

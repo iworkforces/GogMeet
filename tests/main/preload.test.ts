@@ -207,7 +207,16 @@ describe("preload/index.ts", () => {
   });
 
   it.each([
-    ["getEvents", "calendar:get-events"],
+    [undefined, "background"],
+    ["background", "background"],
+    ["user", "user"],
+  ] as const)("calendar.getEvents(%s) asks for a %s refresh", async (reason, sent) => {
+    const api = await loadApi();
+    await api.calendar.getEvents(reason);
+    expect(ipc.invoke).toHaveBeenCalledExactlyOnceWith("calendar:get-events", { reason: sent });
+  });
+
+  it.each([
     ["requestPermission", "calendar:request-permission"],
     ["getPermissionStatus", "calendar:permission-status"],
     ["disconnect", "calendar:disconnect"],
