@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppGraph } from "../../src/main/composition/app-graph.js";
-import { ok } from "../../src/domain/entities/result.js";
+import type { CalendarResult } from "../../src/domain/entities/calendar-result.js";
+import { ok, type Result } from "../../src/domain/entities/result.js";
 import { testAppGraph } from "../helpers/app-graph.js";
+import { captureLog } from "../helpers/main-log.js";
 import {
   asTestEventId,
   asTestIsoUtc,
@@ -22,14 +24,6 @@ vi.mock("electron", () => ({
     vi.fn().mockImplementation(() => ({ show: vi.fn() })),
     { isSupported: vi.fn().mockReturnValue(false) },
   ),
-}));
-
-vi.mock("electron-log", () => ({
-  default: {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-  },
 }));
 
 const mockGetCalendarEventsResult = vi.fn<AppGraph["calendar"]["getEventsResult"]>();
@@ -228,24 +222,30 @@ describe("shortcuts", () => {
 
   describe("notification and error paths", () => {
     it("warns and notifies when joining fails", async () => {
-      const log = (await import("electron-log")).default;
+      const lines = captureLog();
       mockJoinById.mockResolvedValueOnce({ ok: false, error: "blocked url" });
       registerShortcuts(shortcutsGraph());
 
       await registeredHandler()();
 
-      expect(log.warn).toHaveBeenCalled();
-      expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/GogMeet/));
+      expect(lines).toEqual([
+        "[info] (system) shortcut-registered",
+        "[info] (system) shortcut-pressed",
+        "[warn] (system) shortcut-join-failed reason=not-opened",
+        "[info] (system) notification-not-shown",
+      ]);
     });
 
     it("logs when the calendar fetch throws", async () => {
-      const log = (await import("electron-log")).default;
+      const lines = captureLog();
       mockGetCalendarEventsResult.mockRejectedValueOnce(new Error("boom"));
       registerShortcuts(shortcutsGraph());
 
       await registeredHandler()();
 
-      expect(log.error).toHaveBeenCalled();
+      expect(lines.at(-1)).toBe(
+        "[error] (system) shortcut-join-failed error=Error message=[redacted]",
+      );
     });
 
     it("clears registration so the shortcut can register again", async () => {
@@ -257,6 +257,149 @@ describe("shortcuts", () => {
 
       mod.registerShortcuts(shortcutsGraph());
       expect(globalShortcut.register).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("repeated presses", () => {
+    /** Notifications are off in this file, so each one shown ends up in the log instead. */
+    let lines: string[];
+
+    beforeEach(() => {
+      lines = captureLog();
+    });
+
+    function notificationsShown(): number {
+      return lines.filter((line) => line.endsWith("notification-not-shown")).length;
+    }
+
+    it("joins once when pressed again while the calendar is still loading", async () => {
+      const calendar = Promise.withResolvers<CalendarResult>();
+      mockGetCalendarEventsResult.mockReturnValue(calendar.promise);
+      registerShortcuts(shortcutsGraph());
+      const press = registeredHandler();
+
+      const presses = [press(), press(), press()];
+      calendar.resolve(okCalendarResult([createMockEvent({ id: asTestEventId("evt-1") })]));
+      await Promise.all(presses);
+
+      expect(mockGetCalendarEventsResult).toHaveBeenCalledTimes(1);
+      expect(mockJoinById).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores a press while the meeting link is still opening", async () => {
+      const opening = Promise.withResolvers<Result<void, string>>();
+      const joinStarted = Promise.withResolvers<void>();
+      mockJoinById.mockImplementationOnce(() => {
+        joinStarted.resolve();
+        return opening.promise;
+      });
+      registerShortcuts(shortcutsGraph());
+      const press = registeredHandler();
+
+      const first = press();
+      await joinStarted.promise;
+      await press();
+      opening.resolve(ok(undefined));
+      await first;
+
+      expect(mockJoinById).toHaveBeenCalledTimes(1);
+    });
+
+    it("opens the meeting again on a press after a completed join", async () => {
+      registerShortcuts(shortcutsGraph());
+      const press = registeredHandler();
+
+      await press();
+      await press();
+
+      expect(mockJoinById.mock.calls).toEqual([["evt-1"], ["evt-1"]]);
+    });
+
+    it("notifies once per failed join and joins on the next press", async () => {
+      const failure = Promise.withResolvers<Result<void, string>>();
+      mockJoinById.mockReturnValueOnce(failure.promise);
+      registerShortcuts(shortcutsGraph());
+      const press = registeredHandler();
+
+      const presses = [press(), press(), press()];
+      failure.resolve({ ok: false, error: "blocked url" });
+      await Promise.all(presses);
+      expect(notificationsShown()).toBe(1);
+
+      await press();
+      expect(mockJoinById).toHaveBeenCalledTimes(2);
+    });
+
+    it("joins on the next press after there was nothing to join", async () => {
+      mockGetCalendarEventsResult.mockResolvedValueOnce(okCalendarResult());
+      registerShortcuts(shortcutsGraph());
+      const press = registeredHandler();
+
+      await press();
+      expect(mockJoinById).not.toHaveBeenCalled();
+      expect(notificationsShown()).toBe(1);
+
+      await press();
+      expect(mockJoinById).toHaveBeenCalledTimes(1);
+    });
+
+    it("joins on the next press after the calendar could not be read", async () => {
+      mockGetCalendarEventsResult.mockResolvedValueOnce({
+        kind: "err",
+        error: "no access",
+        code: "permission-denied",
+      });
+      registerShortcuts(shortcutsGraph());
+      const press = registeredHandler();
+
+      await press();
+      await press();
+
+      expect(mockJoinById).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["calendar", "join"] as const)(
+      "joins on the next press after the %s promise rejected",
+      async (failing) => {
+        const mock = failing === "calendar" ? mockGetCalendarEventsResult : mockJoinById;
+        mock.mockRejectedValueOnce(new Error("boom"));
+        registerShortcuts(shortcutsGraph());
+        const press = registeredHandler();
+
+        await press();
+        mockJoinById.mockClear();
+        await press();
+
+        expect(mockJoinById).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("does not hold back a join from elsewhere", async () => {
+      const calendar = Promise.withResolvers<CalendarResult>();
+      mockGetCalendarEventsResult.mockReturnValueOnce(calendar.promise);
+      const graph = shortcutsGraph();
+      registerShortcuts(graph);
+
+      const pressed = registeredHandler()();
+      await graph.join.byId(asTestEventId("evt-from-tray"));
+      expect(mockJoinById.mock.calls).toEqual([["evt-from-tray"]]);
+
+      calendar.resolve(okCalendarResult());
+      await pressed;
+    });
+
+    it("keeps meeting titles and links out of the log", async () => {
+      mockJoinById.mockResolvedValueOnce({ ok: false, error: "blocked https://meet.google.com/x" });
+      registerShortcuts(shortcutsGraph());
+      const press = registeredHandler();
+
+      await Promise.all([press(), press()]);
+      await press();
+
+      const written = lines.join("\n");
+      expect(written).toContain("shortcut-pressed");
+      expect(written).not.toContain("Team Standup");
+      expect(written).not.toContain("https://");
     });
   });
 });

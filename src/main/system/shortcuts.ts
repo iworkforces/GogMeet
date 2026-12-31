@@ -2,9 +2,11 @@ import { globalShortcut, Notification } from "electron";
 import { isCalendarOk } from "../../domain/entities/calendar-result.js";
 import { pickJoinTarget } from "../../domain/services/pick-join-target.js";
 import type { AppGraph } from "../composition/app-graph.js";
-import log from "electron-log";
+import { systemLog } from "../utils/log.js";
 
 let registered = false;
+/** One join at a time from the shortcut. Joins from the tray, alert and popover never look at it. */
+let joining = false;
 
 function notifyUser(title: string, body: string): void {
   try {
@@ -12,47 +14,55 @@ function notifyUser(title: string, body: string): void {
       new Notification({ title, body }).show();
       return;
     }
-  } catch {
-    // fall through to log
+  } catch (error) {
+    systemLog.warn("notification-failed", { error });
+    return;
   }
-  log.info(`[shortcuts] ${title}: ${body}`);
+  systemLog.info("notification-not-shown");
 }
 
 export function registerShortcuts(graph: AppGraph): void {
   if (registered) return;
 
   const ret = globalShortcut.register("CmdOrCtrl+Shift+M", async () => {
-    log.info("[shortcuts] Cmd+Shift+M pressed — joining next meeting");
+    if (joining) {
+      systemLog.info("shortcut-ignored");
+      return;
+    }
+    joining = true;
+    systemLog.info("shortcut-pressed");
     try {
       const result =
         graph.scheduler.getLastKnownEvents() ?? (await graph.calendar.getEventsResult());
       if (!isCalendarOk(result)) {
-        log.warn("[shortcuts] No calendar access");
+        systemLog.warn("shortcut-join-failed", { reason: "no-calendar" });
         notifyUser("GogMeet", "Calendar access is required to join a meeting.");
         return;
       }
       const target = pickJoinTarget(result.events, Date.now());
       if (!target) {
-        log.info("[shortcuts] No joinable meetings");
+        systemLog.info("shortcut-found-no-meeting");
         notifyUser("GogMeet", "No upcoming meetings with a join link.");
         return;
       }
 
       const joined = await graph.join.byId(target.id);
       if (!joined.ok) {
-        log.warn("[shortcuts] Join failed:", joined.error);
+        systemLog.warn("shortcut-join-failed", { reason: "not-opened" });
         notifyUser("GogMeet", joined.error);
       }
     } catch (e) {
-      log.error("[shortcuts] Failed to join meeting:", e);
+      systemLog.error("shortcut-join-failed", { error: e });
+    } finally {
+      joining = false;
     }
   });
 
   if (ret) {
     registered = true;
-    log.info("[shortcuts] Registered Cmd+Shift+M");
+    systemLog.info("shortcut-registered");
   } else {
-    log.warn("[shortcuts] Failed to register Cmd+Shift+M");
+    systemLog.warn("shortcut-registration-failed");
   }
 }
 
