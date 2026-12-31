@@ -1,27 +1,30 @@
 import { createHash } from "node:crypto";
 import { readFile, writeFile, unlink, stat } from "node:fs/promises";
-import { join } from "node:path";
 
 import {
   BINARY_PATH,
   COMPILED_SWIFT_SOURCE_PATH,
   HASH_PATH,
+  createStagedBinaryPath,
   ensureSecureCacheDir,
-  installBundledHelperCandidates,
+  installBundledHelper,
   isBinaryExecutable,
-  lockdownBinary,
+  publishStagedBinary,
   readSwiftSource,
+  removeStagedBinaries,
   resolveBundledHelperPath,
   resolveSwiftOccurrenceIdentitySourcePath,
   resolveSwiftSourcePath,
   verifyBinaryHash,
 } from "./binary-cache.js";
 import { compileWithRetries, stripBinary } from "./binary-compiler.js";
+import { swiftLog } from "../utils/log.js";
 import { classifySwiftError, SWIFT_EXIT_CODES, SwiftHelperError } from "./event-validator.js";
 import {
   isIntegritySpawnFailure,
   runSwiftHelperProcess,
   SwiftHelperProcessError,
+  type RunSwiftHelperProcessOptions,
 } from "./swift-helper-process.js";
 
 /** Exit codes that are semantic helper outcomes — do not recompile on these. */
@@ -33,8 +36,40 @@ function isSemanticSwiftExit(exitCode: number | undefined): boolean {
   );
 }
 
+/**
+ * After a failed build, callers get its error for this long instead of another compile.
+ * Long, because most of these Macs lack the tools and every try can show Apple's install dialog.
+ */
+export const BUILD_FAILURE_COOLDOWN_MS: number = 60 * 60_000;
+
+interface FailedBuild {
+  readonly sourceHash: string;
+  readonly error: unknown;
+  readonly until: number;
+}
+
+/** One build that several callers may wait for. It stops when the last of them gives up. */
+interface SharedBuild {
+  readonly promise: Promise<void>;
+  readonly controller: AbortController;
+  waiters: number;
+}
+
 let hashVerified = false;
-let ensureBinaryInFlight: Promise<void> | null = null;
+let sharedBuild: SharedBuild | null = null;
+let failedBuild: FailedBuild | null = null;
+/** An installed helper was broken, and it may have been the bundled one. Build on this Mac instead. */
+let skipBundledHelper = false;
+
+/** Start over for the next caller: the user asked for a retry, or the Mac was asleep. */
+export function clearBuildCooldown(): void {
+  failedBuild = null;
+  skipBundledHelper = false;
+}
+
+function startBuildCooldown(sourceHash: string, error: unknown): void {
+  failedBuild = { sourceHash, error, until: Date.now() + BUILD_FAILURE_COOLDOWN_MS };
+}
 
 interface SourceHashCacheEntry {
   readonly occurrenceIdentityPath: string;
@@ -96,52 +131,41 @@ function invalidateSourceHashCache(): void {
   sourceHashCache = null;
 }
 
-function logError(error: unknown): void {
-  console.error("[binary-manager]", error);
-}
-
 function logDebug(error: unknown): void {
   // Truly ignorable cases (e.g. optional cleanup) — log at debug level.
   console.debug("[binary-manager]", error);
 }
 
-/**
- * Prefer a prebuilt helper when packaging provides one.
- * `resolvePath` is injectable for unit tests (host is never asar-packaged).
- */
-export async function tryInstallBundledHelper(
-  resolvePath: () => string | null = () => resolveBundledHelperPath(),
-): Promise<boolean> {
-  // Only packaged Electron builds may ship an optional helper under Resources/.
-  // resolveBundledHelperPath() is null outside asar packaging (dev / unit tests).
-  const preferred = resolvePath();
-  if (preferred === null) return false;
-
-  // Prefer the resolved path, then probe common Resources layouts as fallbacks.
-  const resources = process.resourcesPath;
-  const arch = process.arch === "arm64" ? "arm64" : "x64";
-  const paths: string[] = [preferred];
-  if (typeof resources === "string" && resources.length > 0) {
-    for (const p of [
-      join(resources, `googlemeet-events-${arch}`),
-      join(resources, "googlemeet-events"),
-      join(resources, "helpers", `googlemeet-events-${arch}`),
-      join(resources, "helpers", "googlemeet-events"),
-    ]) {
-      if (!paths.includes(p)) paths.push(p);
-    }
-  }
-
-  let sourceHash: string | undefined;
+/** True when the cached helper is executable and was built from these sources. */
+async function isBinaryCurrent(sourceHash: string): Promise<boolean> {
+  if (!(await isBinaryExecutable())) return false;
   try {
-    sourceHash = await getSourceHash(resolveSwiftSourcePath());
-  } catch {
-    // Source missing in some fixtures — still install the bundled binary.
+    return (await readFile(HASH_PATH, "utf-8")).trim() === sourceHash;
+  } catch (err) {
+    logDebug(err);
+    return false;
   }
-  return installBundledHelperCandidates(paths, sourceHash);
 }
 
-async function ensureBinaryCycle(): Promise<void> {
+/** Build beside the installed helper, so that a failure leaves that one and its hash alone. */
+async function buildBinary(
+  swiftSrc: string,
+  sourceHash: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const stagedPath = createStagedBinaryPath();
+  try {
+    await writeFile(COMPILED_SWIFT_SOURCE_PATH, await readSwiftSource(swiftSrc));
+    await compileWithRetries(COMPILED_SWIFT_SOURCE_PATH, stagedPath, signal);
+    await stripBinary(stagedPath);
+    signal.throwIfAborted();
+    await publishStagedBinary(stagedPath, sourceHash);
+  } finally {
+    await removeStagedBinaries();
+  }
+}
+
+async function ensureBinaryCycle(signal: AbortSignal): Promise<void> {
   // Locate Swift source
   // IMPORTANT: swiftc cannot read files from inside ASAR archives.
   // We must use the unpacked version when running from ASAR.
@@ -150,65 +174,76 @@ async function ensureBinaryCycle(): Promise<void> {
 
   await ensureSecureCacheDir();
 
-  // Prefer a prebuilt helper shipped in Resources/ when present (optional).
-  if (!(await isBinaryExecutable())) {
-    const installed = await tryInstallBundledHelper();
-    if (installed && (await isBinaryExecutable())) {
-      return;
-    }
-  }
-
   // Compute hash of current Swift source (memoized by mtime). Throws clear
   // error if source missing via readSwiftSource on cache miss.
   const currentHash = await getSourceHash(swiftSrc);
+  if (await isBinaryCurrent(currentHash)) return;
 
-  // Check if binary exists AND hash matches
-  if (await isBinaryExecutable()) {
-    let storedHash = "";
-    try {
-      storedHash = await readFile(HASH_PATH, "utf-8");
-    } catch (err) {
-      logDebug(err);
-    }
-    if (storedHash.trim() === currentHash) {
-      return; // binary is up-to-date
-    }
-    // Hash changed — delete stale binary and recompile
-    console.log("[binary-manager] Swift source changed — recompiling binary");
-    try {
-      await unlink(BINARY_PATH);
-    } catch (err) {
-      logDebug(err);
-    }
-    // Stale binary path also means any in-process cache should be re-validated
-    // on the next ensureBinary cycle.
-    invalidateSourceHashCache();
+  const bundledPath = skipBundledHelper ? null : resolveBundledHelperPath();
+  if (bundledPath !== null && (await installBundledHelper(bundledPath, currentHash))) return;
+
+  if (failedBuild?.sourceHash === currentHash && Date.now() < failedBuild.until) {
+    throw failedBuild.error;
   }
 
-  await writeFile(COMPILED_SWIFT_SOURCE_PATH, await readSwiftSource(swiftSrc));
-  await compileWithRetries(COMPILED_SWIFT_SOURCE_PATH);
-
-  // Strip debug symbols from compiled binary for smaller size
-  await stripBinary();
-
-  // Lock down the compiled binary so other users on the host cannot read or
-  // execute the cached helper.
-  await lockdownBinary(BINARY_PATH);
-
-  // Store hash for future comparisons
-  await writeFile(HASH_PATH, currentHash, "utf-8");
+  console.log("[binary-manager] No Swift helper for the current sources — compiling");
+  try {
+    await buildBinary(swiftSrc, currentHash, signal);
+    failedBuild = null;
+    swiftLog.working("build");
+  } catch (err) {
+    signal.throwIfAborted();
+    swiftLog.failing("build", { error: err });
+    startBuildCooldown(currentHash, err);
+    throw err;
+  }
 }
 
-/** Compile the Swift EventKit helper if not already compiled. */
-export function ensureBinary(): Promise<void> {
-  if (ensureBinaryInFlight !== null) {
-    return ensureBinaryInFlight;
-  }
+function joinBuild(): SharedBuild {
+  if (sharedBuild !== null && !sharedBuild.controller.signal.aborted) return sharedBuild;
 
-  ensureBinaryInFlight = ensureBinaryCycle().finally(() => {
-    ensureBinaryInFlight = null;
+  const controller = new AbortController();
+  // A cancelled build may still be winding down; its successor waits for that.
+  const previous = sharedBuild?.promise.catch(logDebug) ?? Promise.resolve();
+  const build: SharedBuild = {
+    promise: previous
+      .then(() => ensureBinaryCycle(controller.signal))
+      .finally(() => {
+        if (sharedBuild === build) sharedBuild = null;
+      }),
+    controller,
+    waiters: 0,
+  };
+  sharedBuild = build;
+  return build;
+}
+
+/**
+ * Compile the Swift EventKit helper if not already compiled. Concurrent callers share one
+ * build. `signal` takes this caller out of it, and the build stops once nobody waits.
+ */
+export function ensureBinary(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  const build = joinBuild();
+  build.waiters += 1;
+  if (signal === undefined) return build.promise;
+
+  return new Promise<void>((resolve, reject) => {
+    const leave = (): void => {
+      build.waiters -= 1;
+      if (build.waiters === 0) build.controller.abort();
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", leave, { once: true });
+    void build.promise
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", leave));
   });
-  return ensureBinaryInFlight;
+}
+
+/** True when a helper built from the current sources is installed. Never starts a build. */
+export async function isSwiftHelperReady(): Promise<boolean> {
+  return isBinaryCurrent(await getSourceHash(resolveSwiftSourcePath()));
 }
 
 /** Duck-type process errors so tests with resetModules still classify correctly. */
@@ -239,11 +274,14 @@ function toSwiftHelperError(err: unknown): SwiftHelperError {
     // Map process failures into classifySwiftError-compatible shape without
     // logging raw calendar payloads (stdout is retained only on the error object
     // for local debugging by callers that already expect helper output).
-    return classifySwiftError({
+    const failure = classifySwiftError({
       code: processErr.spawnCode ?? processErr.exitCode,
       message: processErr.message,
       stderr: processErr.stderr,
     });
+    // The class does not tell a timeout from a crash, and the log should.
+    failure.cause = processErr;
+    return failure;
   }
   return classifySwiftError(err);
 }
@@ -261,27 +299,50 @@ async function revalidateIntegrityFailure(): Promise<boolean> {
   return !matches;
 }
 
-async function invalidateAndRecompileOnce(): Promise<void> {
-  console.warn("[binary-manager] Swift binary integrity failure — recompiling once");
-  try {
-    await unlink(BINARY_PATH);
-  } catch (cleanupErr) {
-    logDebug(cleanupErr);
-  }
-  try {
-    await unlink(HASH_PATH);
-  } catch (cleanupErr) {
-    logDebug(cleanupErr);
+async function discardBinary(): Promise<void> {
+  for (const path of [BINARY_PATH, HASH_PATH]) {
+    try {
+      await unlink(path);
+    } catch (cleanupErr) {
+      logDebug(cleanupErr);
+    }
   }
   invalidateSourceHashCache();
   hashVerified = false;
-  await ensureBinary();
 }
 
-async function executeHelper(signal?: AbortSignal): Promise<string> {
+/** Replace a helper that is proven broken. This one build does not wait for a cooldown. */
+async function replaceBrokenBinary(signal?: AbortSignal): Promise<void> {
+  swiftLog.warn("broken-helper-replaced");
+  clearBuildCooldown();
+  // Before the helper is gone, so that no other caller can put the same bundled copy back.
+  skipBundledHelper = true;
+  await discardBinary();
+  await ensureBinary(signal);
+}
+
+/**
+ * Whether a spawn failure proves that the installed helper is broken. The source hash
+ * says nothing about the binary itself, so a refusal to execute it is enough.
+ */
+async function isBinaryBroken(err: SwiftHelperProcessError | null): Promise<boolean> {
+  if (err === null || !isIntegritySpawnFailure(err)) return false;
+  return err.spawnCode === "ENOEXEC" || (await revalidateIntegrityFailure());
+}
+
+/** What to run: read the events, print the access status, or ask the user for access. */
+export type SwiftHelperMode = "events" | "status" | "request-access";
+
+const MODE_OPTIONS = {
+  events: { args: [] },
+  status: { args: ["--status"] },
+  "request-access": { args: ["--request-access"], interactive: true },
+} as const satisfies Record<SwiftHelperMode, Partial<RunSwiftHelperProcessOptions>>;
+
+async function executeHelper(mode: SwiftHelperMode, signal?: AbortSignal): Promise<string> {
   const result = await runSwiftHelperProcess({
     binaryPath: BINARY_PATH,
-    args: [],
+    ...MODE_OPTIONS[mode],
     ...(signal !== undefined ? { signal } : {}),
   });
   return result.stdout.trim();
@@ -289,68 +350,53 @@ async function executeHelper(signal?: AbortSignal): Promise<string> {
 
 /**
  * Run the compiled Swift EventKit helper and return raw stdout.
- * Optional AbortSignal cancels the child (SIGTERM → grace → SIGKILL).
+ * Optional AbortSignal cancels the build it waits for, or the child (SIGTERM → grace → SIGKILL).
  *
- * Recompiles at most once, and only after verified integrity failure
+ * Recompiles at most once per call, and only after verified integrity failure
  * (hash mismatch / missing-or-non-executable binary / spawn ENOENT|ENOEXEC).
  * Timeout, output overflow, semantic EventKit exits, and other process
  * failures never unlink or recompile the binary.
  */
-export async function runSwiftHelper(signal?: AbortSignal): Promise<string> {
-  await ensureBinary();
+export async function runSwiftHelper(
+  signal?: AbortSignal,
+  mode: SwiftHelperMode = "events",
+): Promise<string> {
+  await ensureBinary(signal);
 
-  let matches = true;
+  let replaced = false;
   if (!hashVerified) {
-    matches = await verifyBinaryHash();
-    hashVerified = matches;
-  }
-
-  if (!matches) {
-    logError(new Error(`Swift binary hash mismatch at ${BINARY_PATH}; will recompile`));
-    const stillBroken = await revalidateIntegrityFailure();
-    if (stillBroken) {
-      await invalidateAndRecompileOnce();
+    hashVerified = await verifyBinaryHash();
+    if (!hashVerified) {
+      swiftLog.warn("helper-hash-mismatch");
+      if (await revalidateIntegrityFailure()) {
+        await replaceBrokenBinary(signal);
+        replaced = true;
+      }
     }
   }
 
   try {
-    return await executeHelper(signal);
+    return await executeHelper(mode, signal);
   } catch (err) {
-    const processErr = asProcessError(err);
-    const classified = toSwiftHelperError(err);
-
-    // Structured EventKit outcomes never recompile.
-    if (isSemanticSwiftExit(classified.exitCode)) {
-      throw classified;
+    if (replaced || !(await isBinaryBroken(asProcessError(err)))) {
+      throw toSwiftHelperError(err);
     }
+    swiftLog.warn("helper-broken", { error: err });
+  }
 
-    // Only integrity-class spawn failures may recompile — and only after
-    // independent revalidation of executable/hash state.
-    const integritySpawn = processErr !== null && isIntegritySpawnFailure(processErr);
-    if (!integritySpawn) {
-      throw classified;
+  try {
+    await replaceBrokenBinary(signal);
+    return await executeHelper(mode, signal);
+  } catch (retryErr) {
+    signal?.throwIfAborted();
+    swiftLog.error("helper-replacement-failed", { error: retryErr });
+    const failure = toSwiftHelperError(retryErr);
+    if (await isBinaryBroken(asProcessError(retryErr))) {
+      // This Mac builds a helper that it cannot run. Without the cooldown every poll would rebuild it.
+      const sourceHash = await getSourceHash(resolveSwiftSourcePath());
+      await discardBinary();
+      startBuildCooldown(sourceHash, failure);
     }
-
-    const stillBroken = await revalidateIntegrityFailure();
-    if (!stillBroken) {
-      // Transient spawn failure without confirmed integrity break — do not thrash.
-      throw classified;
-    }
-
-    logError(err);
-    try {
-      await invalidateAndRecompileOnce();
-      return await executeHelper(signal);
-    } catch (retryErr) {
-      console.error("[binary-manager] Swift binary recompile/retry failed:", retryErr);
-      const retryClassified = toSwiftHelperError(retryErr);
-      if (isSemanticSwiftExit(retryClassified.exitCode)) {
-        throw retryClassified;
-      }
-      if (retryErr instanceof SwiftHelperError) {
-        throw retryErr;
-      }
-      throw retryClassified;
-    }
+    throw failure;
   }
 }
