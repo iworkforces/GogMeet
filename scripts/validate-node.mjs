@@ -24,6 +24,7 @@
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMainScript } from "./entrypoint.mjs";
 
 export const REQUIRED_MAJOR = 26;
 
@@ -108,10 +109,6 @@ export function runValidation(options = {}) {
 }
 
 // CLI entry: run only when invoked directly (not when imported by tests).
-const invokedDirectly =
-  typeof process.argv[1] === "string" &&
-  fileURLToPath(import.meta.url) === process.argv[1];
-
-if (invokedDirectly) {
+if (isMainScript(import.meta.url)) {
   process.exit(runValidation());
 }
