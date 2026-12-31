@@ -50,7 +50,7 @@ Unsigned or ad-hoc beta builds may be blocked by Gatekeeper; see [Troubleshootin
 
 **macOS**
 
-- macOS 11.0 or newer.
+- macOS 13.0 or newer. Installs on older systems stay on the last version that runs there.
 - Calendar access permission for GogMeet.
 - A Calendar account with Google Meet, Zoom, or Calendly URLs.
 
