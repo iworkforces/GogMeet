@@ -10,9 +10,11 @@ import {
 } from "../helpers/test-utils.js";
 import { schedulerTestContext } from "../helpers/scheduler-runtime.js";
 
+const { showNotification } = vi.hoisted(() => ({ showNotification: vi.fn() }));
+
 vi.mock("electron", () => {
   function MockNotification(this: { show: ReturnType<typeof vi.fn> }) {
-    this.show = vi.fn();
+    this.show = showNotification;
   }
 
   return {
@@ -33,6 +35,7 @@ vi.mock("../../src/domain/services/build-meet-url.js", () => ({
 
 const { scheduleEvents } = await import("../../src/main/scheduler/index.js");
 const { scheduleBrowserTimer } = await import("../../src/main/scheduler/browser-timer.js");
+const { TIMER_TOLERANCE_MS } = await import("../../src/main/scheduler/late-join.js");
 const { buildMeetUrl } = await import("../../src/domain/services/build-meet-url.js");
 
 const BASE_NOW = new Date("2026-06-18T12:00:00.000Z").getTime();
@@ -159,5 +162,61 @@ describe("scheduler browser auto-open deadline", () => {
     // Past start with grace 0: mark fired so we do not reschedule storms
     expect(runtime.state.firedEvents.has(event.id)).toBe(true);
     expect(runtime.state.timers.has(event.id)).toBe(false);
+  });
+
+  describe("with At start and zero grace", () => {
+    beforeEach(() => {
+      setOpenBeforeMinutes(0);
+      showNotification.mockClear();
+    });
+
+    /** Move the clock past the start while the due callback still waits for its turn. */
+    function reachStartLate(event: MeetingEvent, lateMs: number): void {
+      scheduleEvents(runtime, [event]);
+      vi.advanceTimersByTime(10 * MINUTE_MS - 1);
+      vi.setSystemTime(BASE_NOW + 10 * MINUTE_MS + lateMs);
+    }
+
+    it("opens once and notifies at the start instant", () => {
+      const startMs = BASE_NOW + 10 * MINUTE_MS;
+      const event = makeEvent("deadline-at-start", startMs, startMs + 30 * MINUTE_MS);
+
+      scheduleEvents(runtime, [event]);
+      vi.advanceTimersByTime(10 * MINUTE_MS);
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(showNotification).toHaveBeenCalledTimes(1);
+
+      scheduleEvents(runtime, [event]);
+      vi.advanceTimersByTime(MINUTE_MS);
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(runtime.state.firedEvents.get(event.id)?.startMs).toBe(startMs);
+    });
+
+    it.each([
+      ["a few milliseconds late", 4, 1],
+      ["last inside the tolerance", TIMER_TOLERANCE_MS - 2, 1],
+      ["a minute late", MINUTE_MS, 0],
+    ])("handles a callback that runs %s", (_label, lateMs, opens) => {
+      const startMs = BASE_NOW + 10 * MINUTE_MS;
+      const event = makeEvent("deadline-late", startMs, startMs + 30 * MINUTE_MS);
+
+      reachStartLate(event, lateMs);
+      vi.advanceTimersByTime(1);
+
+      expect(open).toHaveBeenCalledTimes(opens);
+      expect(showNotification).toHaveBeenCalledTimes(opens);
+      expect(runtime.state.firedEvents.has(event.id)).toBe(true);
+    });
+
+    it("still opens when a poll lands on the start before the callback", () => {
+      const startMs = BASE_NOW + 10 * MINUTE_MS;
+      const event = makeEvent("deadline-poll-at-start", startMs, startMs + 30 * MINUTE_MS);
+
+      reachStartLate(event, 0);
+      scheduleEvents(runtime, [event]);
+      vi.advanceTimersByTime(1);
+
+      expect(open).toHaveBeenCalledTimes(1);
+    });
   });
 });

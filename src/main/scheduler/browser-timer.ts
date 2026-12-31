@@ -4,6 +4,8 @@ import type { EventId } from "../../domain/entities/brand.js";
 import { isInQuietHours } from "../../domain/entities/settings.js";
 import { FIRED_EVENT_TTL_MS } from "./state/state-timers.js";
 import { buildMeetUrl } from "../../domain/services/build-meet-url.js";
+import { loggablePlatform, schedulerLog } from "../utils/log.js";
+import { browserOpenDeadlineMs } from "./late-join.js";
 import type { SchedulerRuntime } from "./runtime.js";
 
 /** Human-readable notification body based on minutes until meeting start. */
@@ -29,7 +31,7 @@ export function scheduleBrowserTimer(
   runtime: SchedulerRuntime,
   event: MeetingEvent,
   effectiveDelay: number,
-  _openAtMs: number,
+  openAtMs: number,
   startMs: number,
   endMs: number,
   graceMs: number,
@@ -47,12 +49,9 @@ export function scheduleBrowserTimer(
       return;
     timers.delete(event.id);
     const now = Date.now();
-    // Past grace window after start: mark fired, do not open
-    if (now >= startMs + graceMs) {
-      firedEvents.set(event.id, endMs + FIRED_EVENT_TTL_MS);
-      return;
-    }
-    firedEvents.set(event.id, endMs + FIRED_EVENT_TTL_MS);
+    firedEvents.set(event.id, { startMs, expiresAt: endMs + FIRED_EVENT_TTL_MS });
+    // Too late to open: the entry above still keeps a later poll from trying again.
+    if (now >= browserOpenDeadlineMs(openAtMs, startMs, graceMs)) return;
     const settings = runtime.dependencies.settings.get();
     if (
       options.nativeNotifications !== false &&
@@ -65,8 +64,8 @@ export function scheduleBrowserTimer(
           title: event.title,
           body: notificationBodyForOpen(startMs, now),
         }).show();
-      } catch {
-        console.warn(`[scheduler] Notification denied for "${event.title}"`);
+      } catch (err) {
+        schedulerLog.warn("notification-failed", { error: err });
       }
     }
     // Open browser for meetings with a URL (suppressed when alert is dismissed via cancelPendingBrowserOpen)
@@ -76,11 +75,10 @@ export function scheduleBrowserTimer(
     }
     const url = buildMeetUrl(event);
     void runtime.dependencies.opener.open(url).then((result) => {
-      if (result.ok) {
-        console.log(`[scheduler] Opened browser for "${event.title}" → ${url}`);
-      } else {
-        console.error(`[scheduler] Failed to open browser for "${event.title}":`, result.error);
-      }
+      // The opener has logged why a link did not open.
+      const platform = loggablePlatform(url);
+      if (result.ok) schedulerLog.info("meeting-opened", { platform });
+      else schedulerLog.error("meeting-open-failed", { platform });
     });
   }, effectiveDelay);
 

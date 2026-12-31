@@ -4,6 +4,8 @@ import type { MeetingEvent } from "../../src/domain/entities/meeting-event.js";
 import type { AppSettings } from "../../src/domain/entities/settings.js";
 import { asTestEventId, createMockEvent, createMockSettings } from "../helpers/test-utils.js";
 import type { SchedulerRuntime } from "../../src/main/scheduler/runtime.js";
+import type { FiredEntry } from "../../src/main/scheduler/state/state-timers.js";
+import { captureLog } from "../helpers/main-log.js";
 import { schedulerTestContext } from "../helpers/scheduler-runtime.js";
 
 // Override the global electron mock with a constructable Notification
@@ -38,7 +40,7 @@ function makeEvent(overrides: Partial<MeetingEvent> = {}): MeetingEvent {
 
 describe("scheduleBrowserTimer", () => {
   let timers: Map<EventId, ReturnType<typeof setTimeout>>;
-  let firedEvents: Map<EventId, number>;
+  let firedEvents: Map<EventId, FiredEntry>;
   let runtime: SchedulerRuntime;
   let open: ReturnType<typeof schedulerTestContext>["open"];
 
@@ -129,8 +131,44 @@ describe("scheduleBrowserTimer", () => {
     expect(buildMeetUrl).toHaveBeenCalledWith(event);
   });
 
-  it("removes timer from map when timer fires", () => {
-    const event = makeEvent();
+  describe("in the log", () => {
+    it.each([
+      ["https://meet.google.com/abc-def-ghi?authuser=user%40test.com", "google-meet"],
+      ["https://acme.zoom.us/j/123456789?pwd=hunter2", "zoom"],
+      ["https://teams.microsoft.com/l/meetup-join/secret", "other"],
+    ])("names the platform of %s, never the link or the title", async (url, platform) => {
+      vi.mocked(buildMeetUrl).mockReturnValue(url);
+      const lines = captureLog();
+      const written = vi.spyOn(console, "log").mockImplementation(() => {});
+
+      schedule(makeEvent({ title: "Salary talk" }));
+      await vi.advanceTimersByTimeAsync(60_000);
+      open.mockResolvedValue({ ok: false, error: `no handler for ${url}` });
+      schedule(makeEvent({ title: "Salary talk" }));
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(lines).toEqual([
+        `[info] (scheduler) meeting-opened platform=${platform}`,
+        `[error] (scheduler) meeting-open-failed platform=${platform}`,
+      ]);
+      expect(JSON.stringify(written.mock.calls)).not.toContain(url);
+      written.mockRestore();
+    });
+
+    it("says that a notification could not be shown, not which one", async () => {
+      vi.mocked(Notification).mockImplementationOnce(function () {
+        throw new Error("Notifications are off, so Salary talk is not shown");
+      });
+      const lines = captureLog();
+      schedule(makeEvent({ title: "Salary talk", meetUrl: undefined }));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(lines).toEqual([
+        "[warn] (scheduler) notification-failed error=Error message=[redacted]",
+      ]);
+    });
+  });
+
+  it("removes timer from map when timer fires", () => {    const event = makeEvent();
     schedule(event);
     expect(timers.has(event.id)).toBe(true);
 
@@ -196,7 +234,7 @@ describe("scheduleBrowserTimer TTL suppression", () => {
     const endMs = Date.now() + 35 * 60_000;
     scheduleBrowserTimer(runtime, event, 60_000, openAtMs, startMs, endMs, 0);
     vi.advanceTimersByTime(60_000);
-    expect(firedEvents.get(event.id)).toBe(endMs + FIFTEEN_MIN_MS);
+    expect(firedEvents.get(event.id)).toEqual({ startMs, expiresAt: endMs + FIFTEEN_MIN_MS });
   });
 });
 
@@ -281,7 +319,10 @@ describe("browser timer notification at firing", () => {
 
     expect(Notification).toHaveBeenCalledTimes(expected);
     expect(open).toHaveBeenCalledTimes(expected);
-    expect(runtime.state.firedEvents.get(event.id)).toBe(endMs + 15 * 60_000);
+    expect(runtime.state.firedEvents.get(event.id)).toEqual({
+      startMs,
+      expiresAt: endMs + 15 * 60_000,
+    });
   });
 
   it("does not let a replaced or stopped callback mutate state or open", () => {
