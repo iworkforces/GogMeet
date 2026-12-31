@@ -13,6 +13,7 @@
 import { app } from "electron";
 
 import { isDarwin } from "../platform/os.js";
+import { calendarLog } from "../utils/log.js";
 import type { CalendarProvider } from "./provider.js";
 
 let cached: CalendarProvider | null = null;
@@ -82,7 +83,7 @@ export function resetCalendarProvider(): void {
     try {
       cached.stopWatch?.();
     } catch (err) {
-      console.warn("[calendar:factory] stopWatch during reset failed:", err);
+      calendarLog.warn("watch-stop-failed", { error: err });
     }
   }
   cached = null;
