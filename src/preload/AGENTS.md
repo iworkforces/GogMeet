@@ -9,7 +9,7 @@ Sandboxed preload. The only bridge from renderer code to main IPC. It brands raw
 | `index.ts` | `contextBridge.exposeInMainWorld("api", api)` and `export type Api` |
 | `tsconfig.json` | Preload project. Electron stays external in `rslib.config.preload.ts` |
 
-`window.api` groups: `calendar` (getEvents, permission, disconnect, getUiState, onResultUpdated), `window.setHeight`, `app` (openExternal, joinMeeting, getVersion), `settings` (get, set, onChanged), `alert` (onShowAlert, notifyDismissed). `getEvents` returns `CalendarPublication` and is the only renderer refresh path.
+`window.api` groups: `calendar` (getEvents, permission, disconnect, getUiState, onResultUpdated), `window.setHeight`, `app` (openExternal, joinMeeting, getVersion), `settings` (get, set, onChanged), `alert` (onShowAlert, notifyDismissed). `getEvents(reason = "background")` sends `{ reason }`, returns `CalendarPublication` and is the only renderer refresh path.
 
 `export type Api` is declared on `Window` in `src/renderer/env.d.ts`. `src/renderer/settings/env.d.ts` only points at that file.
 
