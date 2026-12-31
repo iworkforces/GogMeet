@@ -110,13 +110,25 @@ export function bindWindowsThemeBackground(win: BrowserWindow, kind: WindowChrom
 }
 
 /**
+ * Take Electron's default menu off a framed window on Windows. Its Reload shortcut would clear
+ * the window's content without telling main. No-op on Darwin, where the menu bar is the app's.
+ */
+export function removeDefaultMenu(win: BrowserWindow): void {
+  if (!isDarwin()) win.removeMenu();
+}
+
+/**
  * Apply always-on-top (and macOS full-screen workspace) behavior for alerts.
  * Windows gets plain always-on-top without mac-only level/workspace APIs.
  */
 export function applyAlertAlwaysOnTop(win: BrowserWindow): void {
   if (isDarwin()) {
     win.setAlwaysOnTop(true, "screen-saver");
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    // The default process-type change would drop the Dock icon Settings or About still holds.
+    win.setVisibleOnAllWorkspaces(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: true,
+    });
     return;
   }
   win.setAlwaysOnTop(true);

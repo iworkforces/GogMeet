@@ -112,6 +112,27 @@ describe("platformWindowChrome", () => {
   });
 });
 
+describe("removeDefaultMenu", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    platformState.darwin = true;
+  });
+
+  it.each([
+    ["Windows", false, 1],
+    ["Darwin", true, 0],
+  ])("on %s", async (_name, darwin, calls) => {
+    platformState.darwin = darwin;
+    const { removeDefaultMenu } = await import("../../src/main/utils/window-chrome.js");
+    const win = { removeMenu: vi.fn() };
+    removeDefaultMenu(win as never);
+    expect(win.removeMenu).toHaveBeenCalledTimes(calls);
+  });
+});
+
 describe("applyAlertAlwaysOnTop", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -127,8 +148,10 @@ describe("applyAlertAlwaysOnTop", () => {
     };
     applyAlertAlwaysOnTop(win as never);
     expect(win.setAlwaysOnTop).toHaveBeenCalledWith(true, "screen-saver");
+    // Without the skip, macOS turns the app into an accessory and drops the Dock icon of an open window.
     expect(win.setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
       visibleOnFullScreen: true,
+      skipTransformProcessType: true,
     });
   });
 
