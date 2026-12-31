@@ -11,6 +11,7 @@ import {
   authorizedOnEvent,
   rendererFileUrl,
 } from "../helpers/ipc-sender.js";
+import { captureLog } from "../helpers/main-log.js";
 
 describe("validateSender (invoke)", () => {
   it("accepts an exact packaged index renderer file", () => {
@@ -102,10 +103,27 @@ describe("validateSender (invoke)", () => {
     };
     expect(validateSender(event)).toBe(false);
   });
+
+  it("logs the reason once and never the address", () => {
+    const lines = captureLog();
+    const urls = [
+      "jane@example.com",
+      "https://evil.example/?code=4/secret",
+      "https://evil.example/again",
+      "file:///Users/jane/%E0%A4%A",
+    ];
+    for (const url of [...urls, ...urls]) {
+      expect(validateSender({ senderFrame: { url } })).toBe(false);
+    }
+    expect(lines).toEqual([
+      "[warn] (ipc) sender-check-failed part=malformed-address",
+      "[warn] (ipc) sender-check-failed part=foreign-page",
+      "[warn] (ipc) sender-check-failed part=malformed-file-path",
+    ]);
+  });
 });
 
-describe("validateOnSender (fire-and-forget)", () => {
-  it("accepts an exact packaged renderer file", () => {
+describe("validateOnSender (fire-and-forget)", () => {  it("accepts an exact packaged renderer file", () => {
     const event = authorizedOnEvent("index") as IpcMainEvent;
     expect(validateOnSender(event)).toBe(true);
   });

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { app, ipcMain, type IpcMainInvokeEvent } from "electron";
 import type { IpcChannelMap, PushChannelMap } from "../../shared/ipc-channels.js";
+import { ipcLog } from "../utils/log.js";
 
 /** Accepted URL origins for IPC senders (renderer served from file:// or localhost in dev) */
 const ALLOWED_ORIGINS = new Set(["http://localhost:5173", "http://127.0.0.1:5173"]);
@@ -27,13 +28,18 @@ export function validateOnSender(event: IpcSenderEvent): boolean {
   return validateSenderUrl(senderUrl);
 }
 
+/** One line for each kind: a page that is not ours can call as often as it likes. */
+function rejectSender(part: "malformed-address" | "malformed-file-path" | "foreign-page"): false {
+  ipcLog.failing("sender-check", { part });
+  return false;
+}
+
 function validateSenderUrl(senderUrl: string): boolean {
   let parsed: URL;
   try {
     parsed = new URL(senderUrl);
   } catch {
-    console.warn("[ipc] Rejected IPC with malformed sender URL:", senderUrl);
-    return false;
+    return rejectSender("malformed-address");
   }
 
   if (ALLOWED_ORIGINS.has(parsed.origin) && parsed.username === "" && parsed.password === "") {
@@ -53,14 +59,11 @@ function validateSenderUrl(senderUrl: string): boolean {
         return true;
       }
     } catch {
-      console.warn("[ipc] Rejected IPC with malformed file sender URL:", senderUrl);
-      return false;
+      return rejectSender("malformed-file-path");
     }
   }
 
-  // Log unauthorized attempt for security auditing
-  console.warn("[ipc] Rejected IPC from unauthorized sender:", senderUrl);
-  return false;
+  return rejectSender("foreign-page");
 }
 
 function isAllowedRendererFile(senderUrl: URL): boolean {
