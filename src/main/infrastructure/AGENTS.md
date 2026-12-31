@@ -7,7 +7,7 @@ This directory contains two driven adapters: settings persistence and allowliste
 | Path                               | Implements          | Responsibility                                                                                                                                                     |
 | ---------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `settings/json-settings-store.ts`  | `SettingsStorePort` | Loads, gets, and updates schema v3 settings under `userData/settings.json`. Its adapter-specific `save` persists the current settings and rewrites migrated input. |
-| `electron/shell-meeting-opener.ts` | `MeetingOpenerPort` | Validates the meeting URL with the domain allowlist, then calls Electron `shell.openExternal`. Logs host only (no full URL) on block/failure.                      |
+| `electron/shell-meeting-opener.ts` | `MeetingOpenerPort` | Validates the meeting URL with the domain allowlist, then calls Electron `shell.openExternal`. Logs the platform, never the URL, on failure.                      |
 
 ## Boundaries
 
@@ -26,5 +26,5 @@ This directory contains two driven adapters: settings persistence and allowliste
 ## NOTES
 
 - `createAppGraph` constructs the opener and the JSON store immediately. The calendar provider stays lazy.
-- `settings.json` is pretty-printed JSON via `writeFile`. It is not a `secure-fs` `0o600` file. ENOENT loads defaults and does not create the file. `get` throws if `load` has not run.
-- Blocked or failed opens log `protocol//hostname/…` or `(invalid-url)`.
+- `settings.json` is pretty-printed JSON, replaced through `writeSecureFile` with `ownerOnly: false`. A damaged file is renamed to `settings.corrupt-<stamp>.json`; an unreadable one blocks writes. ENOENT loads defaults and does not create the file. `get` throws if `load` has not run.
+- A blocked open logs `meeting-link-blocked` and a failed one `meeting-link-failed` with the platform. Neither names the host.
