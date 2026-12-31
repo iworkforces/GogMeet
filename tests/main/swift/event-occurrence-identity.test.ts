@@ -6,13 +6,14 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { describe, expect, it } from "vitest";
+import { HAS_SWIFT_COMPILER } from "./swift-toolchain.js";
 
 const execFileAsync = promisify(execFile);
 const occurrenceIdentitySource = fileURLToPath(
   new URL("../../../src/main/swift/event-occurrence-identity.swift", import.meta.url),
 );
 
-describe.skipIf(process.platform !== "darwin")("eventRecordIdentifier", () => {
+describe.skipIf(!HAS_SWIFT_COMPILER)("eventRecordIdentifier", () => {
   it(
     "distinguishes recurrence occurrences and remains stable for identical inputs",
     { timeout: 60_000 },
