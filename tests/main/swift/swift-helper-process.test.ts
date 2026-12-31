@@ -1,10 +1,10 @@
-import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { writeFile, chmod, unlink, mkdtemp } from "node:fs/promises";
+import { describe, it, expect, afterEach, beforeEach, onTestFinished, vi } from "vitest";
+import { writeFile, chmod, mkdtemp, open, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { EventEmitter } from "node:events";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter, on } from "node:events";
+import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 
 /**
  * Hoisted spawn control: default to real child_process.spawn so existing
@@ -63,9 +63,11 @@ import {
   SwiftHelperProcessError,
   isIntegritySpawnFailure,
 } from "../../../src/main/swift/swift-helper-process.js";
+import { calendarLiveOk } from "../../../src/domain/entities/calendar-result.js";
+import { createCalendarRefreshCoordinator } from "../../../src/main/calendar/refresh-coordinator.js";
+import { createMockEvent } from "../../helpers/test-utils.js";
 
 const tempDirs: string[] = [];
-const tempFiles: string[] = [];
 
 beforeEach(() => {
   spawnControl.useRealSpawn();
@@ -73,46 +75,60 @@ beforeEach(() => {
 
 afterEach(async () => {
   spawnControl.useRealSpawn();
-  for (const f of tempFiles.splice(0)) {
-    try {
-      await unlink(f);
-    } catch {
-      // ignore
-    }
-  }
-  for (const d of tempDirs.splice(0)) {
-    try {
-      await unlink(d);
-    } catch {
-      // ignore — dir may not be empty; best-effort
-    }
+  for (const dir of tempDirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
-/** Minimal duplex child used to exercise runner branches without a real binary. */
-function createMockChild(): ChildProcessWithoutNullStreams & {
+type MockChild = ChildProcessWithoutNullStreams & {
   stdout: EventEmitter;
   stderr: EventEmitter;
-} {
-  const child = new EventEmitter() as ChildProcessWithoutNullStreams & {
-    stdout: EventEmitter;
-    stderr: EventEmitter;
-    killed: boolean;
-  };
+  killed: boolean;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+};
+
+/**
+ * Minimal duplex child used to exercise runner branches without a real binary.
+ * Like Node, `kill()` sets `killed` as soon as the signal is sent, whether or not
+ * the process ends; only an ended process has an exit code or a signal.
+ */
+function createMockChild(options: { ignoresSigterm?: boolean } = {}): MockChild {
+  const child = new EventEmitter() as MockChild;
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.killed = false;
-  child.kill = ((signal?: NodeJS.Signals | number) => {
+  child.exitCode = null;
+  child.signalCode = null;
+  child.kill = vi.fn((signal: NodeJS.Signals) => {
     child.killed = true;
+    if (signal === "SIGTERM" && options.ignoresSigterm === true) return true;
     queueMicrotask(() => {
-      child.emit(
-        "close",
-        signal === "SIGKILL" ? null : 1,
-        typeof signal === "string" ? signal : null,
-      );
+      child.signalCode = signal;
+      child.emit("close", null, signal);
     });
     return true;
-  }) as ChildProcessWithoutNullStreams["kill"];
+  }) as unknown as ChildProcessWithoutNullStreams["kill"];
+  return child;
+}
+
+function sentSignals(child: MockChild): unknown[] {
+  return vi.mocked(child.kill).mock.calls.map(([signal]) => signal);
+}
+
+/** What `spawn` returns when the system has no file descriptors left. */
+function createChildWithoutStreams(code: "EMFILE" | "ENFILE"): EventEmitter {
+  const child = Object.assign(new EventEmitter(), {
+    pid: undefined,
+    exitCode: null as number | null,
+    signalCode: null,
+    kill: vi.fn(() => false),
+  });
+  process.nextTick(() => {
+    child.exitCode = -24;
+    child.emit("error", Object.assign(new Error(`spawn helper ${code}`), { code, errno: -24 }));
+    child.emit("close", -24, null);
+  });
   return child;
 }
 
@@ -121,7 +137,6 @@ async function writeNodeFixture(source: string): Promise<string> {
   tempDirs.push(dir);
   const path = join(dir, "fixture.mjs");
   await writeFile(path, source, "utf-8");
-  tempFiles.push(path);
   await chmod(path, 0o755);
   return path;
 }
@@ -496,33 +511,239 @@ describe("runSwiftHelperProcess", () => {
     });
   });
 
-  it("escalates SIGTERM to SIGKILL after kill grace on timeout", async () => {
+  it("gives a person as long as they need", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
     const child = createMockChild();
-    const killSignals: Array<NodeJS.Signals | number | undefined> = [];
-    child.killed = false;
-    child.kill = ((signal?: NodeJS.Signals | number) => {
-      killSignals.push(signal);
-      // Stay "alive" after SIGTERM so grace timer escalates.
-      if (signal === "SIGKILL") {
-        child.killed = true;
-        queueMicrotask(() => child.emit("close", null, "SIGKILL"));
-      }
-      return true;
-    }) as ChildProcessWithoutNullStreams["kill"];
     spawnControl.useMockChild(child);
 
-    const promise = runSwiftHelperProcess({
-      binaryPath: "/mock-helper",
-      timeoutMs: 30,
-      killGraceMs: 20,
+    const promise = runSwiftHelperProcess({ binaryPath: "/fake/helper", interactive: true });
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(child.kill).not.toHaveBeenCalled();
+    child.stdout.emit("data", Buffer.from("full-access\n"));
+    child.emit("close", 0, null);
+
+    await expect(promise).resolves.toMatchObject({ stdout: "full-access\n" });
+  });
+
+  it("holds the stdin open that tells the helper whether the app is alive", async () => {
+    const path = await writeNodeFixture(`
+      process.stdin.once("end", () => process.stdout.write("app gone")).resume();
+      process.stdout.write("ready");
+    `);
+    const promise = runSwiftHelperProcess({ binaryPath: process.execPath, args: [path] });
+    const child = spawnControl.spawnMock.mock.results.at(-1)?.value as ChildProcess;
+    onTestFinished(() => void child.kill("SIGKILL"));
+
+    // Closing the pipe is what happens when the app ends.
+    child.stdout?.once("data", () => child.stdin?.end());
+
+    await expect(promise).resolves.toMatchObject({ stdout: "readyapp gone" });
+    expect(child.stdin).not.toBeNull();
+  });
+
+  describe("a helper that ignores SIGTERM", () => {
+    beforeEach(() => {
+      // Only the runner's own deadlines are faked; real children keep running in real time.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     });
 
-    await expect(promise).rejects.toMatchObject({
-      failureKind: "timeout",
+    afterEach(() => {
+      vi.useRealTimers();
     });
-    expect(killSignals).toContain("SIGTERM");
-    expect(killSignals).toContain("SIGKILL");
+
+    it.skipIf(process.platform === "win32")(
+      "is killed after the grace period and rejects with the timeout",
+      async () => {
+        const path = await writeNodeFixture(`
+          process.on("SIGTERM", () => process.stdout.write("ignored"));
+          setInterval(() => {}, 1000);
+          process.stdout.write("ready");
+        `);
+        const promise = runSwiftHelperProcess({ binaryPath: process.execPath, args: [path] });
+        const settled = vi.fn();
+        promise.then(settled, settled);
+        const child = spawnControl.spawnMock.mock.results.at(-1)?.value as ChildProcess;
+        onTestFinished(() => void child.kill("SIGKILL"));
+        const says = async (word: string): Promise<void> => {
+          for await (const [chunk] of on(child.stdout!, "data")) {
+            if (String(chunk).includes(word)) return;
+          }
+        };
+
+        await says("ready");
+        const ignored = says("ignored");
+        await vi.advanceTimersByTimeAsync(SWIFT_HELPER_TIMEOUT_MS);
+        await ignored;
+        expect(child.killed).toBe(true);
+        expect(child.exitCode).toBeNull();
+        expect(settled).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(SWIFT_HELPER_KILL_GRACE_MS);
+        await expect(promise).rejects.toMatchObject({
+          failureKind: "timeout",
+          signal: "SIGKILL",
+        });
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it.each([
+      { trigger: "timeout" },
+      { trigger: "abort" },
+      { trigger: "stdout-overflow" },
+      { trigger: "stderr-overflow" },
+    ])("escalates once after $trigger and keeps that reason", async ({ trigger }) => {
+      const child = createMockChild({ ignoresSigterm: true });
+      spawnControl.useMockChild(child);
+      const controller = new AbortController();
+      const promise = runSwiftHelperProcess({
+        binaryPath: "/mock-helper",
+        stdoutLimitBytes: 4,
+        stderrLimitBytes: 4,
+        signal: controller.signal,
+      });
+      const rejection = expect(promise).rejects.toMatchObject({ failureKind: trigger });
+
+      if (trigger === "timeout") await vi.advanceTimersByTimeAsync(SWIFT_HELPER_TIMEOUT_MS);
+      if (trigger === "abort") controller.abort();
+      if (trigger === "stdout-overflow") child.stdout.emit("data", Buffer.from("12345"));
+      if (trigger === "stderr-overflow") child.stderr.emit("data", Buffer.from("12345"));
+      expect(sentSignals(child)).toEqual(["SIGTERM"]);
+
+      await vi.advanceTimersByTimeAsync(SWIFT_HELPER_KILL_GRACE_MS - 1);
+      expect(sentSignals(child)).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(1);
+
+      await rejection;
+      expect(sentSignals(child)).toEqual(["SIGTERM", "SIGKILL"]);
+    });
+
+    it("runs one termination sequence for repeated abort and overflow events", async () => {
+      const child = createMockChild({ ignoresSigterm: true });
+      spawnControl.useMockChild(child);
+      const controller = new AbortController();
+      const promise = runSwiftHelperProcess({
+        binaryPath: "/mock-helper",
+        stdoutLimitBytes: 4,
+        stderrLimitBytes: 4,
+        signal: controller.signal,
+      });
+      const rejection = expect(promise).rejects.toMatchObject({ failureKind: "stdout-overflow" });
+
+      child.stdout.emit("data", Buffer.from("12345"));
+      await vi.advanceTimersByTimeAsync(SWIFT_HELPER_KILL_GRACE_MS - 1);
+      controller.abort();
+      child.stderr.emit("data", Buffer.from("12345"));
+      child.stdout.emit("data", Buffer.from("12345"));
+      await vi.advanceTimersByTimeAsync(1);
+
+      await rejection;
+      expect(sentSignals(child)).toEqual(["SIGTERM", "SIGKILL"]);
+      await vi.advanceTimersByTimeAsync(SWIFT_HELPER_TIMEOUT_MS);
+      expect(sentSignals(child)).toEqual(["SIGTERM", "SIGKILL"]);
+    });
+
+    it("does not signal a child again when it exits within the grace period", async () => {
+      const child = createMockChild();
+      spawnControl.useMockChild(child);
+      const promise = runSwiftHelperProcess({ binaryPath: "/mock-helper" });
+      const rejection = expect(promise).rejects.toMatchObject({ failureKind: "timeout" });
+
+      await vi.advanceTimersByTimeAsync(SWIFT_HELPER_TIMEOUT_MS);
+      await rejection;
+
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(SWIFT_HELPER_KILL_GRACE_MS);
+      expect(sentSignals(child)).toEqual(["SIGTERM"]);
+    });
+
+    it("releases the refresh coordinator so that the next poll starts a new helper", async () => {
+      const stuck = createMockChild({ ignoresSigterm: true });
+      spawnControl.useMockChild(stuck);
+      const coordinator = createCalendarRefreshCoordinator(async (signal) => {
+        const { stdout } = await runSwiftHelperProcess({ binaryPath: "/mock-helper", signal });
+        return calendarLiveOk([createMockEvent({ title: stdout })], "complete", Date.now());
+      });
+      const blocked = expect(coordinator.requestRefresh()).rejects.toMatchObject({
+        failureKind: "timeout",
+      });
+      await vi.advanceTimersByTimeAsync(SWIFT_HELPER_TIMEOUT_MS + SWIFT_HELPER_KILL_GRACE_MS);
+      await blocked;
+
+      const healthy = createMockChild();
+      spawnControl.useMockChild(healthy);
+      const next = coordinator.requestRefresh();
+      healthy.stdout.emit("data", "after the kill");
+      healthy.emit("close", 0, null);
+
+      await expect(next).resolves.toMatchObject({
+        result: { kind: "ok", events: [{ title: "after the kill" }] },
+      });
+      expect(stuck.kill).toHaveBeenCalledWith("SIGKILL");
+    });
   });
+
+  it.each(["EMFILE", "ENFILE"] as const)(
+    "reports %s from a child without streams as a spawn failure",
+    async (code) => {
+      const escaped = vi.fn();
+      process.on("uncaughtException", escaped);
+      process.on("unhandledRejection", escaped);
+      try {
+        spawnControl.useMockChild(createChildWithoutStreams(code));
+        const promise = runSwiftHelperProcess({ binaryPath: "/mock-helper" });
+
+        await expect(promise).rejects.toMatchObject({
+          name: "SwiftHelperProcessError",
+          failureKind: "spawn",
+          spawnCode: code,
+        });
+        await promise.catch((err: SwiftHelperProcessError) => {
+          expect(isIntegritySpawnFailure(err)).toBe(false);
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(escaped).not.toHaveBeenCalled();
+      } finally {
+        process.off("uncaughtException", escaped);
+        process.off("unhandledRejection", escaped);
+      }
+    },
+  );
+
+  it.each([-85, -86, -88])(
+    "reports macOS error %i, which Node cannot name, as a binary that cannot run",
+    async (errno) => {
+      spawnControl.useSpawnThrow(
+        Object.assign(new Error(`spawn Unknown system error ${errno}`), {
+          errno,
+          code: `Unknown system error ${errno}`,
+        }),
+      );
+      await expect(runSwiftHelperProcess({ binaryPath: "/mock-helper" })).rejects.toMatchObject({
+        failureKind: "spawn",
+        spawnCode: "ENOEXEC",
+      });
+    },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "reports a real truncated executable as a binary that cannot run",
+    async () => {
+      const path = await writeNodeFixture("");
+      const source = await open(process.execPath);
+      try {
+        const { buffer } = await source.read(Buffer.alloc(4096), 0, 4096, 0);
+        await writeFile(path, buffer);
+      } finally {
+        await source.close();
+      }
+      await expect(runSwiftHelperProcess({ binaryPath: path })).rejects.toMatchObject({
+        failureKind: "spawn",
+        spawnCode: "ENOEXEC",
+      });
+    },
+  );
 
   it("defaults args to empty when omitted", async () => {
     const child = createMockChild();

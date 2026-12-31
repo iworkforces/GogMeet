@@ -7,11 +7,10 @@
  * SIGTERM → grace → SIGKILL.
  */
 
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 
-// Named free-function import (not method .As): production Rslib bundles can
-// tree-shake bare side-effect installs of Object.prototype.As.
-import { As } from "../../shared/utils/as.js";
+import { isObjectRecord } from "../../domain/entities/type-guards.js";
+import { swiftLog } from "../utils/log.js";
 
 /** stdout allocation ceiling for one-shot EventKit dumps (not a performance optimum). */
 export const SWIFT_HELPER_STDOUT_LIMIT_BYTES: number = 8 * 1024 * 1024;
@@ -64,6 +63,8 @@ export interface RunSwiftHelperProcessOptions {
   readonly stderrLimitBytes?: number;
   readonly killGraceMs?: number;
   readonly signal?: AbortSignal;
+  /** The helper waits for a person, so no deadline applies. */
+  readonly interactive?: boolean;
 }
 
 export interface RunSwiftHelperProcessResult {
@@ -82,6 +83,23 @@ function signalName(signal: AbortSignal): string {
     // ignore
   }
   return "AbortError";
+}
+
+/** macOS errors for a damaged or foreign binary: EBADEXEC, EBADARCH, EBADMACHO. Node has no names for them. */
+const MACOS_BAD_EXECUTABLE_ERRNOS: readonly unknown[] = [-85, -86, -88];
+
+function spawnErrorCode(err: unknown): string | undefined {
+  if (!isObjectRecord(err)) return undefined;
+  if (MACOS_BAD_EXECUTABLE_ERRNOS.includes(err["errno"])) return "ENOEXEC";
+  return typeof err["code"] === "string" ? err["code"] : undefined;
+}
+
+function spawnFailure(err: unknown): SwiftHelperProcessError {
+  const message = err instanceof Error ? err.message : "";
+  return new SwiftHelperProcessError("spawn", message || "Swift helper spawn failed", {
+    spawnCode: spawnErrorCode(err),
+    cause: err,
+  });
 }
 
 /**
@@ -104,7 +122,7 @@ export function runSwiftHelperProcess(
     let aborted = false;
     let stdoutOverflow = false;
     let stderrOverflow = false;
-    let spawnError: NodeJS.ErrnoException | null = null;
+    let terminating = false;
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -113,7 +131,7 @@ export function runSwiftHelperProcess(
 
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     let killHandle: ReturnType<typeof setTimeout> | null = null;
-    let child: ChildProcessWithoutNullStreams | null = null;
+    let child: ChildProcess;
 
     const concatUtf8 = (chunks: Buffer[]): string => Buffer.concat(chunks).toString("utf8");
 
@@ -154,23 +172,24 @@ export function runSwiftHelperProcess(
       reject(error);
     };
 
-    const requestKill = (): void => {
-      if (child === null || child.killed) return;
+    const signalChild = (signal: NodeJS.Signals): void => {
+      // `killed` only says that a signal was sent. A process is gone once it has an exit code or signal.
+      if (child.exitCode !== null || child.signalCode !== null) return;
       try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
+        child.kill(signal);
+      } catch (err) {
+        swiftLog.warn("helper-kill-failed", { signal, error: err });
       }
-      if (killHandle !== null) return;
+    };
+
+    /** SIGTERM now, SIGKILL after the grace period. Later triggers join the running sequence. */
+    const requestKill = (): void => {
+      if (terminating) return;
+      terminating = true;
+      signalChild("SIGTERM");
       killHandle = setTimeout(() => {
         killHandle = null;
-        if (child !== null && !child.killed) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }
+        signalChild("SIGKILL");
       }, killGraceMs);
       killHandle.unref?.();
     };
@@ -226,58 +245,29 @@ export function runSwiftHelperProcess(
     }
 
     try {
-      child = As<ChildProcessWithoutNullStreams>(
-        spawn(options.binaryPath, [...args], {
-          shell: false,
-          stdio: ["ignore", "pipe", "pipe"],
-        }),
-      );
+      child = spawn(options.binaryPath, [...args], {
+        shell: false,
+        // Nothing is written to stdin. It closes when this app ends, and then the helper ends too.
+        stdio: ["pipe", "pipe", "pipe"],
+      });
     } catch (err) {
-      const code =
-        err !== null && typeof err === "object" && "code" in err && typeof err.code === "string"
-          ? err.code
-          : undefined;
-      settleErr(
-        new SwiftHelperProcessError(
-          "spawn",
-          err instanceof Error ? err.message : "Swift helper spawn failed",
-          {
-            spawnCode: code,
-            cause: err,
-          },
-        ),
-      );
+      settleErr(spawnFailure(err));
       return;
     }
 
-    child.stdout.on("data", (chunk: Buffer | string) => {
-      onStreamData("stdout", typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer | string) => {
-      onStreamData("stderr", typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-    });
-
-    child.on("error", (err: NodeJS.ErrnoException) => {
-      spawnError = err;
-      // Ensure close eventually fires; request kill is a no-op if never started.
-      requestKill();
+    // Before the streams: without file descriptors the child has none, and only this event says why.
+    child.on("error", (err) => {
+      if (child.pid === undefined) {
+        settleErr(spawnFailure(err));
+        return;
+      }
+      // The process runs but could not be signalled; `close` still reports how it ended.
+      swiftLog.warn("helper-process-error", { error: err });
     });
 
     child.on("close", (code, signal) => {
       const stdout = concatUtf8(stdoutChunks);
       const stderr = concatUtf8(stderrChunks);
-
-      if (spawnError) {
-        settleErr(
-          new SwiftHelperProcessError("spawn", spawnError.message || "Swift helper spawn failed", {
-            spawnCode: typeof spawnError.code === "string" ? spawnError.code : undefined,
-            stdout,
-            stderr,
-            cause: spawnError,
-          }),
-        );
-        return;
-      }
 
       if (stdoutOverflow) {
         settleErr(
@@ -350,10 +340,18 @@ export function runSwiftHelperProcess(
       );
     });
 
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      onStreamData("stdout", typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      onStreamData("stderr", typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+
     if (upstream) {
       upstream.addEventListener("abort", onUpstreamAbort, { once: true });
     }
 
+    if (options.interactive) return;
     timeoutHandle = setTimeout(() => {
       timedOut = true;
       requestKill();
@@ -362,7 +360,7 @@ export function runSwiftHelperProcess(
   });
 }
 
-/** True when a process failure indicates the binary path is missing or not executable. */
+/** True when a process failure indicates that the binary is missing or cannot be executed. */
 export function isIntegritySpawnFailure(
   error: Pick<SwiftHelperProcessError, "failureKind" | "spawnCode">,
 ): boolean {
