@@ -1,5 +1,6 @@
 import "./styles.css";
 import type { AlertPayload } from "../../shared/alert.js";
+import { err, type Result } from "../../domain/entities/result.js";
 import { escapeHtml } from "../../shared/utils/escape-html.js";
 import { isElementTarget } from "../utils/dom.js";
 
@@ -113,7 +114,14 @@ function showPresentation(data: AlertPayload): void {
     if (!active || dismissing || !data.hasMeetUrl || !joinBtn || joinBtn.disabled) return;
     joinBtn.disabled = true;
     joinBtn.textContent = "Opening…";
-    const result = await joinMeeting(data.id);
+    let result: Result<void, string>;
+    try {
+      result = await joinMeeting(data.id);
+    } catch (error) {
+      // The call can fail before main's handler runs, so it never became a Result.
+      console.error("[alert] Join call rejected:", error);
+      result = err("Could not open the meeting");
+    }
     if (!active || dismissing || !card?.isConnected) return;
     switch (result.ok) {
       case true:

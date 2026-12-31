@@ -191,6 +191,57 @@ describe("alert join and dismiss", () => {
     },
   );
 
+  it.each([
+    ["returned error", async () => ({ ok: false as const, error: "" })],
+    [
+      "rejected call",
+      async () => {
+        throw new Error("Error invoking remote method: https://meet.google.com/abc?token=secret");
+      },
+    ],
+  ])("gives Join back after a %s and starts one new join per click", async (_kind, fail) => {
+    // Given a join that fails on the transport or in main.
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    joinMeeting.mockImplementationOnce(fail);
+    showAlert();
+    button("join").click();
+    expect(button("join").disabled).toBe(true);
+    // When the failure arrives.
+    await vi.waitFor(() => expect(document.getElementById("join-error")).not.toBeNull());
+    // Then both kinds end in the same retryable state, without a retry of their own.
+    expect(document.getElementById("join-error")?.textContent).toBe("Could not open the meeting");
+    expect(button("join").disabled).toBe(false);
+    expect(button("join").textContent).toBe("Join Meeting");
+    expect(notifyDismissed).not.toHaveBeenCalled();
+    expect(joinMeeting).toHaveBeenCalledOnce();
+    button("join").click();
+    expect(joinMeeting).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["dismissed", "replaced"] as const)(
+    "ignores a rejected join that arrives after the alert was %s",
+    async (change) => {
+      // Given an unresolved join on an alert that then moves on.
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const pending = Promise.withResolvers<Result<void, string>>();
+      joinMeeting.mockReturnValueOnce(pending.promise);
+      showAlert();
+      button("join").click();
+      if (change === "dismissed") button("dismiss").click();
+      else showAlert({ id: asTestEventId("evt-alert-2"), title: "Replacement" });
+      const shown = document.body.innerHTML;
+      const joinDisabled = button("join").disabled;
+      // When the old call rejects.
+      pending.reject(new Error("Obsolete rejection"));
+      await expect(pending.promise).rejects.toThrow("Obsolete rejection");
+      await Promise.resolve();
+      // Then nothing on the page changes.
+      expect(document.body.innerHTML).toBe(shown);
+      expect(button("join").disabled).toBe(joinDisabled);
+      expect(joinMeeting).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each([true, false])(
     "drops late join failure while the replacement is joining (same ID: %s)",
     async (sameId) => {

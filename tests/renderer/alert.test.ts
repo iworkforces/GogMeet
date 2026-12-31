@@ -8,130 +8,16 @@ afterEach(() => {
 /**
  * Tests for alert/index.ts
  *
- * The alert module registers a callback via window.api.alert.onShowAlert and
- * sets up delegated events + keyboard dismiss on DOMContentLoaded.
- * Most functions are module-private, so we test:
- * 1. Module loads correctly
- * 2. formatTimeRange logic (concepts)
- * 3. Dismiss animation pattern (DOM-based simulation)
+ * Its functions are module-private, so every test loads a fresh copy of the real module with
+ * `loadAlertModule` and drives the callback it registered on window.api.alert.onShowAlert.
  */
-
-describe("alert/index.ts", () => {
-  beforeEach(() => {
-    document.body.innerHTML = '<div id="app"></div>';
-    vi.restoreAllMocks();
-  });
-
-  it("module can be imported without errors", async () => {
-    // Mock window.api before importing the module
-    vi.stubGlobal("api", {
-      alert: {
-        onShowAlert: vi.fn(() => vi.fn()),
-        notifyDismissed: vi.fn(),
-      },
-    });
-
-    const module = await import("../../src/renderer/alert/index.js");
-    expect(module).toBeDefined();
-  });
-});
-
-describe("formatTimeRange logic", () => {
-  it("returns 'All day' for all-day events (concept)", () => {
-    const isAllDay = true;
-    expect(isAllDay).toBe(true);
-  });
-
-  it("handles same-day vs multi-day date ranges", () => {
-    const start = new Date("2026-03-27T10:00:00");
-    const end = new Date("2026-03-27T10:30:00");
-    expect(start.toDateString()).toBe(end.toDateString());
-
-    const end2 = new Date("2026-03-28T14:00:00");
-    expect(start.toDateString()).not.toBe(end2.toDateString());
-  });
-
-  it("detects invalid dates via NaN", () => {
-    const invalid = new Date("not-a-date");
-    expect(Number.isNaN(invalid.getTime())).toBe(true);
-
-    const valid = new Date("2026-03-27T10:00:00");
-    expect(Number.isNaN(valid.getTime())).toBe(false);
-  });
-});
-
-describe("alert DOM structure", () => {
-  beforeEach(() => {
-    document.body.innerHTML = '<div id="app"></div>';
-  });
-
-  it("dismiss button has data-action attribute", () => {
-    document.body.innerHTML =
-      '<div id="app"><article class="alert-card"><button class="alert-btn alert-btn-dismiss" data-action="dismiss">Dismiss</button></article></div>';
-
-    const btn = document.querySelector('[data-action="dismiss"]');
-    expect(btn).not.toBeNull();
-    expect(btn?.textContent).toContain("Dismiss");
-  });
-
-  it("alert-card element can receive animation events", () => {
-    document.body.innerHTML =
-      '<div id="app"><article class="alert-card"><p>Test</p></article></div>';
-
-    const card = document.querySelector(".alert-card");
-    expect(card).not.toBeNull();
-
-    card?.classList.add("alert-dismissing");
-    expect(card?.classList.contains("alert-dismissing")).toBe(true);
-  });
-
-  it("escapeHtml is imported from shared module", async () => {
-    const { escapeHtml } = await import("../../src/shared/utils/escape-html.js");
-    expect(typeof escapeHtml).toBe("function");
-    expect(escapeHtml("<script>")).not.toContain("<script>");
-  });
-});
-
-describe("alert event delegation", () => {
-  beforeEach(() => {
-    document.body.innerHTML = '<div id="app"></div>';
-    vi.restoreAllMocks();
-  });
-
-  it("click on dismiss button finds data-action", () => {
-    document.body.innerHTML =
-      '<div id="app"><article class="alert-card"><button data-action="dismiss">Dismiss</button></article></div>';
-
-    const app = document.getElementById("app");
-    const btn = app?.querySelector("[data-action]");
-    expect(btn?.getAttribute("data-action")).toBe("dismiss");
-  });
-
-  it("click outside data-action elements returns null", () => {
-    document.body.innerHTML =
-      '<div id="app"><article class="alert-card"><p>No action here</p></article></div>';
-
-    const span = document.querySelector("p");
-    const action = (span as HTMLElement)?.closest?.("[data-action]");
-    expect(action).toBeNull();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Extended coverage: Escape key dismiss, alert:show IPC push DOM update,
-// and duplicate-uid coalescing (rapid showAlert calls).
-//
-// These tests exercise the alert module by capturing the onShowAlert callback
-// registered at module-import time, then driving it directly. Each test uses
-// vi.resetModules() so the module's private state (isDismissing flag, IIFE
-// listener registration) is fresh and Independent.
-// ─────────────────────────────────────────────────────────────────────────────
 
 type AlertCallback = (data: import("../../src/shared/alert.js").AlertPayload) => void;
 
 interface AlertHarness {
   callback: AlertCallback;
   onShowAlertMock: ReturnType<typeof vi.fn>;
+  joinMeeting: ReturnType<typeof vi.fn>;
   notifyDismissed: ReturnType<typeof vi.fn>;
 }
 
@@ -169,10 +55,11 @@ async function loadAlertModule(): Promise<AlertHarness> {
   installListenerTracker();
 
   const onShowAlertMock = vi.fn<(cb: AlertCallback) => () => void>(() => vi.fn());
+  const joinMeeting = vi.fn().mockResolvedValue({ ok: true, value: undefined });
   const notifyDismissed = vi.fn();
   vi.stubGlobal("api", {
     alert: { onShowAlert: onShowAlertMock, notifyDismissed },
-    app: { joinMeeting: vi.fn().mockResolvedValue({ ok: true, value: undefined }) },
+    app: { joinMeeting },
   });
 
   await import("../../src/renderer/alert/index.js");
@@ -183,7 +70,7 @@ async function loadAlertModule(): Promise<AlertHarness> {
   if (!firstCall || typeof firstCall[0] !== "function") {
     throw new Error("alert module did not register onShowAlert callback");
   }
-  return { callback: firstCall[0], onShowAlertMock, notifyDismissed };
+  return { callback: firstCall[0], onShowAlertMock, joinMeeting, notifyDismissed };
 }
 
 function makeAlertPayload(
@@ -261,6 +148,18 @@ describe("alert: Escape key dismiss handler registration", () => {
     expect(notifyDismissed).toHaveBeenCalledExactlyOnceWith("evt-1");
     expect(closeSpy).not.toHaveBeenCalled();
   });
+
+  it("ignores a click on the card outside its buttons", async () => {
+    const { callback, joinMeeting, notifyDismissed } = await loadAlertModule();
+    callback(makeAlertPayload());
+
+    document.querySelector<HTMLElement>(".alert-title")!.click();
+    expect(joinMeeting).not.toHaveBeenCalled();
+    expect(notifyDismissed).not.toHaveBeenCalled();
+
+    document.querySelector<HTMLButtonElement>('[data-action="dismiss"]')!.click();
+    expect(notifyDismissed).toHaveBeenCalledOnce();
+  });
 });
 
 describe("alert: alert:show IPC push updates DOM correctly", () => {
@@ -273,7 +172,7 @@ describe("alert: alert:show IPC push updates DOM correctly", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders title, calendar, and time range from payload", async () => {
+  it("renders title and calendar from payload", async () => {
     const { callback } = await loadAlertModule();
     callback(
       makeAlertPayload({
@@ -288,6 +187,32 @@ describe("alert: alert:show IPC push updates DOM correctly", () => {
     expect(html).toContain("Meeting Starting");
     expect(document.querySelector(".alert-card")).not.toBeNull();
     expect(document.querySelector(".alert-title")).not.toBeNull();
+  });
+
+  it.each([
+    // The hour cycle and the order of day and month follow the system locale.
+    [
+      "only the times of a meeting within one day",
+      new Date(2026, 5, 15, 10, 0),
+      new Date(2026, 5, 15, 10, 30),
+      /^\D*10\D00\D* – \D*10\D30\D*$/,
+    ],
+    [
+      "both dates of a meeting that crosses midnight",
+      new Date(2026, 5, 15, 23, 30),
+      new Date(2026, 5, 16, 0, 45),
+      /15.*(23|11)\D30.* – .*16.*\D45/,
+    ],
+  ])("shows %s", async (_range, start, end, expected) => {
+    const { callback } = await loadAlertModule();
+    callback(
+      makeAlertPayload({
+        startDate: asTestIsoUtc(start.toISOString()),
+        endDate: asTestIsoUtc(end.toISOString()),
+      }),
+    );
+    const range = document.querySelector(".alert-metadata-row:last-child span:last-child");
+    expect(range?.textContent).toMatch(expected);
   });
 
   it("escapes HTML in user-controlled fields (XSS protection)", async () => {
